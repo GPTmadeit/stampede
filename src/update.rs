@@ -103,7 +103,12 @@ struct Found {
     sums_url: Option<String>,
 }
 
-fn latest() -> Result<Option<Found>, String> {
+fn current_version() -> semver::Version {
+    semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
+}
+
+/// The newest published release, if it's newer than `current`.
+fn latest(current: &semver::Version) -> Result<Option<Found>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let rel: GhRelease = agent()
         .get(&url)
@@ -117,8 +122,7 @@ fn latest() -> Result<Option<Found>, String> {
     }
     let version = semver::Version::parse(rel.tag_name.trim_start_matches('v'))
         .map_err(|e| format!("bad release tag {}: {e}", rel.tag_name))?;
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
-    if version <= current {
+    if version <= *current {
         return Ok(None);
     }
     let suffix = format!("{}.zip", platform());
@@ -140,7 +144,7 @@ fn latest() -> Result<Option<Found>, String> {
 pub fn spawn_check(status: SharedStatus) {
     *status.lock() = Status::Checking;
     std::thread::spawn(move || {
-        let s = match latest() {
+        let s = match latest(&current_version()) {
             Ok(Some(f)) => Status::Available { version: f.version.to_string(), notes: f.notes },
             Ok(None) => Status::UpToDate,
             Err(e) => Status::Error(e),
@@ -156,7 +160,7 @@ pub fn spawn_install(status: SharedStatus) {
     };
     *status.lock() = Status::Installing { version: version.clone() };
     std::thread::spawn(move || {
-        let s = match install() {
+        let s = match install(&current_version()) {
             Ok((v, detail)) => Status::Installed { version: v, detail },
             Err(e) => Status::Error(e),
         };
@@ -174,8 +178,8 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn install() -> Result<(String, String), String> {
-    let f = latest()?.ok_or("already up to date")?;
+fn install(current: &semver::Version) -> Result<(String, String), String> {
+    let f = latest(current)?.ok_or("already up to date")?;
     let data = download(&f.zip_url)?;
     let hash = hex(&Sha256::digest(&data));
     match &f.sums_url {
@@ -369,5 +373,28 @@ mod tests {
         replace(&base.join("src/Stampede.vst3"), &base.join("dst/Stampede.vst3")).unwrap();
         assert_eq!(std::fs::read(dst.join("Stampede.so")).unwrap(), b"new");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Downloads the real latest release from GitHub and installs it over fake old plugin files
+    /// in a throwaway home folder. Needs network: `cargo test --release -- --ignored live_update`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn live_update_installs_latest_release() {
+        let home = std::env::temp_dir().join(format!("stampede-home-{}", std::process::id()));
+        let vst3 = home.join(".vst3/Stampede.vst3/Contents/x86_64-linux");
+        std::fs::create_dir_all(&vst3).unwrap();
+        std::fs::write(vst3.join("Stampede.so"), b"old").unwrap();
+        std::fs::create_dir_all(home.join(".clap")).unwrap();
+        std::fs::write(home.join(".clap/Stampede.clap"), b"old").unwrap();
+        std::env::set_var("HOME", &home);
+
+        let (version, detail) = install(&semver::Version::new(0, 0, 0)).expect("update failed");
+        println!("installed {version}: {detail}");
+        let so = std::fs::read(vst3.join("Stampede.so")).unwrap();
+        let clap = std::fs::read(home.join(".clap/Stampede.clap")).unwrap();
+        assert!(so.len() > 100_000 && so.starts_with(b"\x7fELF"), "VST3 binary not replaced");
+        assert!(clap.len() > 100_000 && clap.starts_with(b"\x7fELF"), "CLAP binary not replaced");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
