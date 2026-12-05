@@ -31,6 +31,36 @@ pub struct Shared {
     pub sample_rate: AtomicF32,
     pub scope: Box<[AtomicF32]>,
     pub scope_pos: AtomicUsize,
+
+    // ---- expansion engines
+    pub kick_env: AtomicF32,
+    pub kick_hits: AtomicU32,
+    pub kick_freq: AtomicF32,
+    pub rumble_level: AtomicF32,
+    pub reso_level: AtomicF32,
+    pub perc_step: [AtomicI32; 6],
+    pub perc_flash: [AtomicF32; 6],
+    pub lane_step: [AtomicI32; 4],
+    pub lane_value: [AtomicF32; 4],
+    pub vox_step: AtomicI32,
+    pub vox_level: AtomicF32,
+    pub vox_vowel: AtomicF32,
+    pub accent: AtomicF32,
+    pub generation: AtomicU32,
+    pub motion_phase: [AtomicF32; 2],
+    pub grain_level: AtomicF32,
+    pub freeze_level: AtomicF32,
+    pub transient_gain: AtomicF32,
+    pub fold_level: AtomicF32,
+    pub metal_level: AtomicF32,
+    pub sub_level: AtomicF32,
+    pub mb_level: [AtomicF32; 3],
+    pub motion_pan: AtomicF32,
+    pub seq_running: AtomicBool,
+    /// Live value of each mod-matrix slot (source x depth) for the editor.
+    pub matrix_value: [AtomicF32; 8],
+    /// Bumped by the editor whenever it edits the step data, so the audio thread re-reads it.
+    pub pattern_rev: AtomicU32,
 }
 
 impl Default for Shared {
@@ -61,11 +91,41 @@ impl Default for Shared {
             sample_rate: AtomicF32::new(48_000.0),
             scope: (0..SCOPE_LEN).map(|_| AtomicF32::new(0.0)).collect(),
             scope_pos: AtomicUsize::new(0),
+            kick_env: AtomicF32::new(0.0),
+            kick_hits: AtomicU32::new(0),
+            kick_freq: AtomicF32::new(50.0),
+            rumble_level: AtomicF32::new(0.0),
+            reso_level: AtomicF32::new(0.0),
+            perc_step: Default::default(),
+            perc_flash: Default::default(),
+            lane_step: Default::default(),
+            lane_value: Default::default(),
+            vox_step: AtomicI32::new(0),
+            vox_level: AtomicF32::new(0.0),
+            vox_vowel: AtomicF32::new(0.0),
+            accent: AtomicF32::new(0.0),
+            generation: AtomicU32::new(0),
+            motion_phase: Default::default(),
+            grain_level: AtomicF32::new(0.0),
+            freeze_level: AtomicF32::new(0.0),
+            transient_gain: AtomicF32::new(0.0),
+            fold_level: AtomicF32::new(0.0),
+            metal_level: AtomicF32::new(0.0),
+            sub_level: AtomicF32::new(0.0),
+            mb_level: Default::default(),
+            motion_pan: AtomicF32::new(0.0),
+            seq_running: AtomicBool::new(false),
+            matrix_value: Default::default(),
+            pattern_rev: AtomicU32::new(0),
         }
     }
 }
 
 impl Shared {
+    /// Tells the audio thread the step data changed.
+    pub fn patterns_changed(&self) {
+        self.pattern_rev.fetch_add(1, Ordering::Release);
+    }
     pub fn set_note(&self, note: u8, on: bool) {
         if note > 127 {
             return;

@@ -2,6 +2,8 @@
 //! stable IDs, so adding parameters later never breaks old presets.
 
 use crate::params::*;
+use crate::patterns::{Lane, Patterns};
+use crate::xparams::*;
 use nih_plug::prelude::Enum;
 
 pub struct Preset {
@@ -9,17 +11,61 @@ pub struct Preset {
     pub category: &'static str,
     pub description: &'static str,
     pub values: Vec<(String, f32)>,
+    /// Step data for the sequencers; `None` = the default patterns.
+    pub patterns: Option<Patterns>,
 }
 
-pub const CATEGORIES: &[&str] = &["Groove", "Hardgroove", "Tribal", "Rage / New School", "Utility", "User"];
+pub const CATEGORIES: &[&str] = &[
+    "Groove",
+    "Hardgroove",
+    "Tribal",
+    "Kick & Rumble",
+    "Percussion",
+    "Vocal / Ritual",
+    "Textures",
+    "Rage / New School",
+    "Utility",
+    "User",
+];
 
 struct B {
     v: Vec<(String, f32)>,
+    pats: Option<Patterns>,
 }
 
 impl B {
     fn new() -> Self {
-        Self { v: Vec::new() }
+        Self { v: Vec::new(), pats: None }
+    }
+    /// Edits the step data (starting from the defaults).
+    fn pat(mut self, f: impl FnOnce(&mut Patterns)) -> Self {
+        let mut p = self.pats.unwrap_or_default();
+        f(&mut p);
+        self.pats = Some(p);
+        self
+    }
+    fn synth_off(self) -> Self {
+        self.on("mx_synon", false)
+    }
+    fn kick(self, ch: KickCharacter, amt: f32, trig: KickTrigger) -> Self {
+        self.on("k_on", true).e("k_char", ch).f("k_charamt", amt).e("k_trig", trig)
+    }
+    fn perc_lane(self, n: usize, inst: PercInstrument, len: i32, tune: f32, level: f32) -> Self {
+        self.on(&format!("pon_{n}"), true)
+            .e(&format!("pinst_{n}"), inst)
+            .f(&format!("plen_{n}"), len as f32)
+            .f(&format!("ptune_{n}"), tune)
+            .f(&format!("plvl_{n}"), level)
+    }
+    fn lane(self, n: usize, dest: ModDest, depth: f32, len: i32, div: Division) -> Self {
+        self.on(&format!("lon_{n}"), true)
+            .e(&format!("ldest_{n}"), dest)
+            .f(&format!("ldepth_{n}"), depth)
+            .f(&format!("llen_{n}"), len as f32)
+            .e(&format!("ldiv_{n}"), div)
+    }
+    fn matrix(self, n: usize, src: ModSource, dest: ModDest, amt: f32) -> Self {
+        self.e(&format!("msrc_{n}"), src).e(&format!("mdest_{n}"), dest).f(&format!("mamt_{n}"), amt)
     }
     fn f(mut self, id: &str, x: f32) -> Self {
         self.v.push((id.to_string(), x));
@@ -90,7 +136,7 @@ impl B {
         self.e("vmode", mode).f("glide", glide_ms)
     }
     fn done(self, name: &'static str, category: &'static str, description: &'static str) -> Preset {
-        Preset { name, category, description, values: self.v }
+        Preset { name, category, description, values: self.v, patterns: self.pats }
     }
 }
 
@@ -359,6 +405,263 @@ pub fn factory() -> Vec<Preset> {
             .lfo(1, LfoDest::Cutoff, LfoShape::Sine, Bar4, 0.3)
             .reverb(0.95, 0.5, 0.45)
             .done("Dark Pad", "Rage / New School", "Slow, wide minor pad for dark atmospheres."),
+    );
+
+
+    // ------------------------------------------------------------ Kick & Rumble
+    v.push(
+        B::new()
+            .synth_off()
+            .kick(KickCharacter::Deep, 0.7, KickTrigger::Midi)
+            .f("k_fund", 46.0).f("k_dec", 520.0).f("k_tail", 0.6).f("k_click", 0.2)
+            .done("Deep Hypno Kick", "Kick & Rumble", "Long, round sub kick. Any key plays it at the set pitch; turn on Key Track to tune it from the keyboard."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .kick(KickCharacter::Punchy, 0.8, KickTrigger::Midi)
+            .f("k_fund", 52.0).f("k_trlvl", 0.6).f("k_click", 0.45).f("k_dec", 260.0).f("k_lvl", 0.65)
+            .on("tr_on", true).f("tr_att", 0.5).f("tr_sus", -0.2)
+            .done("Punchy Groove Kick", "Kick & Rumble", "Short, tight kick with the transient designer pushing the attack."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .kick(KickCharacter::Industrial, 0.8, KickTrigger::Midi)
+            .f("k_dist", 0.45).e("k_dtype", ShapeType::Fold).f("k_noiselvl", 0.25).f("k_dec", 340.0).f("k_lvl", 0.6)
+            .on("mb_on", true).f("mb_dmid", 0.55).f("mb_dhigh", 0.4).f("mb_out", -5.0)
+            .done("Industrial Kick", "Kick & Rumble", "Folded, noisy kick for industrial and hard techno."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .kick(KickCharacter::Hollow, 0.7, KickTrigger::Midi)
+            .f("k_bodyres", 0.5).f("k_bodytune", 7.0).f("k_dec", 300.0)
+            .done("Hollow Tribal Kick", "Kick & Rumble", "Resonant, hollow kick that sits between a kick and a tom."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .kick(KickCharacter::Deep, 0.5, KickTrigger::Internal)
+            .f("k_fund", 50.0).f("k_dec", 300.0)
+            .on("rb_on", true).f("rb_decay", 0.8).f("rb_drv", 0.45).f("rb_lp", 220.0).f("rb_pump", 0.85)
+            .f("rb_fb", 0.35).f("rb_emph", 0.5)
+            .done("Rumble Kick 4x4", "Kick & Rumble", "Four-on-the-floor kick with a pumping reverb rumble, locked to FL's tempo. Press play (or hold a key)."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .kick(KickCharacter::Clean, 0.5, KickTrigger::Internal)
+            .f("k_fund", 47.0)
+            .on("rb_on", true).f("rb_decay", 0.88).f("rb_drv", 0.7).e("rb_dtype", ShapeType::Tube)
+            .f("rb_lp", 300.0).f("rb_res", 0.35).f("rb_fmove", 0.4).e("rb_moddiv", Division::Bar2)
+            .f("rb_volmod", 0.35).e("rb_voldiv", Division::D16).f("rb_tex", 0.4).f("rb_width", 0.5)
+            .on("sh_on", true).e("sh_src", SubSource::Kick).f("sh_lvl", 0.35).e("sh_env", SubEnvMode::Trigger)
+            .matrix(1, ModSource::KickEnv, ModDest::RumbleCutoff, 0.3)
+            .done("Hypnotic Rumble", "Kick & Rumble", "Dirty, moving rumble with a 1/16 tremolo and sub reinforcement following the kick."),
+    );
+
+    // ------------------------------------------------------------ Percussion
+    v.push(
+        B::new()
+            .synth_off()
+            .on("pc_on", true)
+            .kick(KickCharacter::Punchy, 0.4, KickTrigger::Internal)
+            .f("k_lvl", 0.7)
+            .f("pc_swing", 0.2).f("pc_hum", 0.2)
+            .reverb(0.45, 0.5, 0.18)
+            .done("Tribal Kit Groove", "Percussion", "Congas, bongos, toms, shaker and rim over a kick: a full tribal groove. Press play or hold a key."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("pc_on", true)
+            .perc_lane(1, PercInstrument::Taiko, 16, 0.0, 0.9)
+            .perc_lane(2, PercInstrument::FrameDrum, 12, 0.0, 0.7)
+            .perc_lane(3, PercInstrument::HandDrum, 16, 2.0, 0.7)
+            .perc_lane(4, PercInstrument::Shaker, 16, 0.0, 0.4)
+            .on("pon_5", false)
+            .on("rs_on", true).e("rs_model", ResoModel::Membrane).e("rs_trig", ResoTrigger::Perc).f("rs_lane", 1.0)
+            .on("rs_keytrk", false).f("rs_freq", 95.0).f("rs_decay", 1400.0).f("rs_lvl", 0.45)
+            .f("mx_percfx", 0.5)
+            .reverb(0.75, 0.5, 0.3)
+            .pat(|p| {
+                p.perc[0] = Lane::from_str("X.......x..x....", 0.9);
+                p.perc[1] = Lane::from_str("..x..x.x..x.", 0.7);
+                p.perc[2] = Lane::from_str("x.xX..x.x.xx.X.x", 0.7);
+                p.perc[3] = Lane::from_str("x.Xxx.Xxx.Xxx.Xx", 0.5);
+            })
+            .done("Ritual Drums", "Percussion", "Taiko, frame drum and hand drums; the taiko excites a ringing membrane."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("pc_on", true)
+            .perc_lane(1, PercInstrument::Metal, 16, 0.0, 0.6)
+            .perc_lane(2, PercInstrument::Rim, 12, 0.0, 0.7)
+            .perc_lane(3, PercInstrument::Clave, 7, 0.0, 0.6)
+            .perc_lane(4, PercInstrument::Impact, 16, 0.0, 0.8)
+            .on("mt_on", true).f("mt_shift", 85.0).f("mt_res", 0.55).f("mt_mix", 0.45)
+            .on("rs_on", true).e("rs_model", ResoModel::Plate).e("rs_trig", ResoTrigger::Perc).f("rs_lane", 4.0)
+            .on("rs_keytrk", false).f("rs_freq", 320.0).f("rs_lvl", 0.35)
+            .delay(D16D, 0.35, 0.2, 0.6)
+            .pat(|p| {
+                p.perc[0] = Lane::from_str("..x...x...x.x.x.", 0.6);
+                p.perc[1] = Lane::from_str("x..x..r..x..", 0.7);
+                p.perc[2] = Lane::from_str("x.x.x..", 0.7);
+                p.perc[3] = Lane::from_str("X.......X.....x.", 0.9);
+            })
+            .done("Metal Workshop", "Percussion", "Machine percussion: frequency-shifted metal, rims and impacts ringing a steel plate."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("pc_on", true)
+            .perc_lane(1, PercInstrument::Conga, 16, 0.0, 0.75).e("pmode_1", LaneMode::Euclid).f("phits_1", 7.0)
+            .perc_lane(2, PercInstrument::Bongo, 12, 0.0, 0.65).e("pmode_2", LaneMode::Euclid).f("phits_2", 5.0)
+            .perc_lane(3, PercInstrument::Woodblock, 7, 0.0, 0.55).e("pmode_3", LaneMode::Euclid).f("phits_3", 3.0)
+            .perc_lane(4, PercInstrument::Tom, 5, -3.0, 0.7).e("pmode_4", LaneMode::Euclid).f("phits_4", 2.0)
+            .on("pon_5", false)
+            .kick(KickCharacter::Deep, 0.4, KickTrigger::Internal).f("k_lvl", 0.6)
+            .on("ev_on", true).f("ev_amt", 0.5).e("ev_every", EvolveInterval::B2)
+            .reverb(0.5, 0.5, 0.15)
+            .done("Euclid Polyrhythm", "Percussion", "Euclidean 7/16, 5/12, 3/7 and 2/5 rhythms against a kick; slowly evolves every 2 bars."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("pc_on", true)
+            .on("sm_on", true).f("sm_pan", 0.6).f("sm_rot", 0.4).e("sm_div", Division::Bar2)
+            .f("pc_hum", 0.3).f("pc_var", 0.35)
+            .matrix(1, ModSource::PercHits, ModDest::ReverbSend, 0.25)
+            .reverb(0.6, 0.5, 0.2)
+            .done("Moving Hands", "Percussion", "The default kit, humanised, with ghost notes and slow stereo motion."),
+    );
+
+    // ------------------------------------------------------------ Vocal / Ritual
+    v.push(
+        B::new()
+            .synth_off()
+            .on("vx_on", true).f("vx_vowel", 3.0).f("vx_char", 0.15)
+            .on("von_2", true).f("vpitch_2", -12.0).f("vchoir_2", 3.0).f("vchoir_1", 2.0)
+            .on("rt_on", true).e("rt_style", RitualStyle::Chant).f("rt_int", 0.7)
+            .f("vatt_1", 250.0).f("vrel_1", 900.0).f("vatt_2", 300.0).f("vrel_2", 1100.0)
+            .reverb(0.9, 0.5, 0.4)
+            .done("Ritual Chant", "Vocal / Ritual", "Deep, layered chant on 'O' drifting through the vowels. Hold low notes (C2-C3)."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("vx_on", true).e("vx_trig", VoxTrigger::Sequencer).on("vs_on", true)
+            .f("vatt_1", 3.0).f("vrel_1", 60.0).f("vx_int", 0.8)
+            .lane(2, ModDest::VoxFormant, 0.4, 12, D16)
+            .delay(D8D, 0.35, 0.2, 0.5)
+            .reverb(0.5, 0.5, 0.2)
+            .done("Vowel Pulse Groove", "Vocal / Ritual", "The vocal sequencer chants vowels on the groove while a lane moves the formants. Press play."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("vx_on", true).e("vx_trig", VoxTrigger::Sequencer).on("vs_on", true)
+            .on("von_2", true).f("vpitch_2", 5.0).f("vchar_2", 0.8)
+            .on("rt_on", true).e("rt_style", RitualStyle::Shout).on("rt_cr", true).f("rt_int", 0.6)
+            .f("vatt_1", 2.0).f("vrel_1", 90.0).f("vatt_2", 2.0).f("vrel_2", 90.0)
+            .on("pc_on", true)
+            .reverb(0.6, 0.5, 0.25)
+            .pat(|p| {
+                p.vox = Lane::from_str("X.....x.X.....x.", 0.9);
+            })
+            .done("Call & Response", "Vocal / Ritual", "Two voices shout and answer each other over the tribal kit."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("vx_on", true)
+            .on("rt_on", true).e("rt_style", RitualStyle::Stab).f("rt_trig", 3.0).f("rt_prob", 0.8).f("rt_int", 0.8)
+            .f("vx_drv", 0.3).f("vx_vowel", 0.0)
+            .on("pc_on", true)
+            .delay(D8, 0.3, 0.2, 0.5)
+            .done("Drum-Triggered Stabs", "Vocal / Ritual", "Every tom hit fires a short vocal stab (percussion-triggered vocal events)."),
+    );
+    v.push(
+        B::new()
+            .synth_off()
+            .on("vx_on", true).f("vx_breath", 0.5).f("vx_unv", 0.3)
+            .on("rt_on", true).e("rt_style", RitualStyle::Breath).f("rt_int", 0.7).f("rt_poly", 0.5)
+            .f("vatt_1", 400.0).f("vrel_1", 1500.0)
+            .on("gr_on", true).f("gr_mix", 0.5).f("gr_size", 180.0).f("gr_spread", 0.9)
+            .reverb(0.85, 0.6, 0.35)
+            .done("Breath Spirits", "Vocal / Ritual", "Airy breath textures smeared by the granular engine. Hold chords."),
+    );
+
+    // ------------------------------------------------------------ Textures
+    v.push(
+        B::new()
+            .osc("oa", Wave::Saw, 0.6).uni("oa", 5, 20.0, 0.8)
+            .e("chord", ChordType::Minor9)
+            .filter(F::Lp24, 1600.0, 0.2, 0.0)
+            .amp(300.0, 800.0, 1.0, 1200.0)
+            .on("gr_on", true).f("gr_mix", 0.6).f("gr_size", 140.0).f("gr_dens", 30.0).f("gr_posrnd", 0.6)
+            .f("gr_pitchrnd", 0.15).f("gr_fb", 0.3)
+            .reverb(0.85, 0.5, 0.35)
+            .done("Granular Haze", "Textures", "Pad dissolved into a cloud of grains. Hold chords and let it smear."),
+    );
+    v.push(
+        B::new()
+            .osc("oa", Wave::Metal, 1.0)
+            .osc("ob", Wave::Bell, 0.6).f("ob_semi", 7.0)
+            .filter(F::Hp12, 250.0, 0.2, 0.0)
+            .amp(0.0, 600.0, 0.0, 600.0)
+            .on("sf_on", true).f("sf_mix", 0.6).f("sf_blur", 0.4).f("sf_tex", 0.4)
+            .on("mt_on", true).e("mt_target", InsertTarget::Synth).f("mt_shift", -60.0).f("mt_mix", 0.4)
+            .reverb(0.8, 0.4, 0.3)
+            .done("Frozen Metal", "Textures", "Metal hits into the spectral freeze. Hit a note, then switch FREEZE on to hold its spectrum."),
+    );
+    v.push(
+        B::new()
+            .osc("oa", Wave::Saw, 0.7)
+            .osc("ob", Wave::Square, 0.4).f("ob_oct", -1.0)
+            .filter(F::Lp24, 1800.0, 0.35, 0.3)
+            .amp(1.0, 300.0, 0.7, 120.0)
+            .mono(VoiceMode::Legato, 30.0)
+            .on("wf_on", true).f("wf_fold", 0.55).f("wf_harm", 0.5).f("wf_fb", 0.2).f("wf_out", -5.0)
+            .on("mb_on", true).f("mb_dlow", 0.1).f("mb_dmid", 0.5).f("mb_out", -4.0)
+            .lane(1, ModDest::FoldAmount, 0.5, 16, D16)
+            .done("Folded Industrial Lead", "Textures", "Wavefolded lead whose fold depth is sequenced by lane 1, through multiband drive."),
+    );
+    v.push(
+        B::new()
+            .osc("oa", Wave::Saw, 0.7)
+            .filter(F::Acid, 500.0, 0.6, 0.4)
+            .fenv(0.5, 150.0, 0.0, 80.0)
+            .amp(1.0, 200.0, 0.6, 60.0)
+            .mono(VoiceMode::Mono, 0.0)
+            .lane(1, ModDest::Cutoff, 0.6, 16, D16)
+            .lane(3, ModDest::Drive, 0.4, 7, D16)
+            .lane(4, ModDest::DelaySend, 0.5, 5, D8)
+            .drive(D::Soft, 0.25, 0.6)
+            .delay(D8D, 0.4, 0.0, 0.5)
+            .on("ev_on", true).f("ev_amt", 0.55).e("ev_every", EvolveInterval::B4)
+            .on("ac_on", true)
+            .pat(|p| {
+                p.lanes[0] = Lane::from_levels("9-4-7-2-8-3-9-5-");
+                p.lanes[0].steps[0].accent = true;
+                p.lanes[0].steps[8].accent = true;
+                p.lanes[0].steps[6].ratchet = 2;
+            })
+            .done("Evolving Hypno Lanes", "Textures", "Hold one note: three lanes of 16, 7 and 5 steps move cutoff, drive and echo, evolving every 4 bars."),
+    );
+    v.push(
+        B::new()
+            .osc("oa", Wave::Saw, 0.7)
+            .on("subon", false)
+            .filter(F::Lp24, 380.0, 0.35, 0.45)
+            .fenv(0.5, 140.0, 0.0, 80.0)
+            .amp(1.0, 180.0, 0.3, 70.0)
+            .mono(VoiceMode::Mono, 0.0)
+            .on("sh_on", true).e("sh_src", SubSource::Synth).f("sh_lvl", 0.6).e("sh_env", SubEnvMode::Gate)
+            .sc(0.6, 0.45, 2.0).e("scmode", SidechainMode::Internal)
+            .done("Sub Reinforced Bass", "Groove", "Rolling bass with the sub harmonic generator an octave below, phase-locked to each note."),
     );
 
     // ------------------------------------------------------------ Utility

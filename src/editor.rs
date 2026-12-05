@@ -16,9 +16,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::params::*;
+use crate::patterns::Patterns;
 use crate::presets::{self, Preset};
 use crate::shared::Shared;
 use crate::update::{self, SharedStatus, Status};
+
+#[path = "editor_x.rs"]
+mod xpages;
 
 pub const WIDTH: u32 = 1120;
 pub const HEIGHT: u32 = 760;
@@ -46,13 +50,23 @@ const SKY: Color32 = Color32::from_rgb(90, 170, 255);
 enum Page {
     Sound,
     Groove,
+    Seq,
+    Kick,
+    Perc,
+    Vox,
+    Mod,
     Fx,
+    Shape,
+    Space,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct UserPreset {
     name: String,
     values: Vec<(String, f32)>,
+    /// Step data (missing in presets saved by 0.1).
+    #[serde(default)]
+    patterns: Option<Patterns>,
 }
 
 /// One entry of the flat preset list used by the browser and the prev/next arrows.
@@ -61,6 +75,7 @@ struct Entry {
     category: String,
     description: String,
     values: Vec<(String, f32)>,
+    patterns: Option<Patterns>,
     user: bool,
 }
 
@@ -80,6 +95,7 @@ struct EditorState {
     toast: Option<(String, f64)>,
     /// Preset to load on the first frame (standalone dev builds only).
     startup_preset: Option<String>,
+    x: xpages::XState,
 }
 
 impl EditorState {
@@ -91,6 +107,7 @@ impl EditorState {
                 category: "User".into(),
                 description: "Saved by you.".into(),
                 values: u.values,
+                patterns: u.patterns,
                 user: true,
             }));
     }
@@ -133,6 +150,10 @@ impl EditorState {
             }
         }
         *self.params.preset_name.write() = entry.name.clone();
+        *self.params.patterns.write() = entry.patterns.unwrap_or_default();
+        self.shared.patterns_changed();
+        // Don't let a stale morph position re-apply over the new preset.
+        self.x.last_morph = self.params.x.morph.value();
     }
 
     fn save_current(&mut self, name: &str) -> Result<(), String> {
@@ -152,6 +173,7 @@ impl EditorState {
         let json = serde_json::to_string_pretty(&UserPreset {
             name: name.to_string(),
             values,
+            patterns: Some(*self.params.patterns.read()),
         })
         .map_err(|e| e.to_string())?;
         std::fs::write(&file, json).map_err(|e| e.to_string())?;
@@ -182,6 +204,7 @@ fn factory_entries() -> Vec<Entry> {
             category: p.category.into(),
             description: p.description.into(),
             values: p.values,
+            patterns: p.patterns,
             user: false,
         })
         .collect()
@@ -240,6 +263,7 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
         scope: vec![0.0; 512],
         toast: None,
         startup_preset: None,
+        x: xpages::XState::default(),
     };
     state.reload_presets();
     // Lets the standalone dev build open straight onto a page for screenshots.
@@ -247,6 +271,13 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
     match std::env::var("STAMPEDE_PAGE").as_deref() {
         Ok("groove") => state.page = Page::Groove,
         Ok("fx") => state.page = Page::Fx,
+        Ok("seq") => state.page = Page::Seq,
+        Ok("kick") => state.page = Page::Kick,
+        Ok("perc") => state.page = Page::Perc,
+        Ok("vox") => state.page = Page::Vox,
+        Ok("mod") => state.page = Page::Mod,
+        Ok("shape") => state.page = Page::Shape,
+        Ok("space") => state.page = Page::Space,
         Ok("browser") => state.browser_open = true,
         _ => {}
     }
@@ -276,6 +307,7 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
             }
         },
         |ctx, setter, state| {
+            xpages::CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
             if let Some(name) = state.startup_preset.take() {
                 if let Some(i) = state.presets.iter().position(|p| p.name == name) {
                     state.load(setter, i);
@@ -298,7 +330,14 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
                         match state.page {
                             Page::Sound => sound_page(&mut page_ui, setter, state),
                             Page::Groove => groove_page(&mut page_ui, setter, state),
+                            Page::Seq => xpages::seq_page(&mut page_ui, setter, state),
+                            Page::Kick => xpages::kick_page(&mut page_ui, setter, state),
+                            Page::Perc => xpages::perc_page(&mut page_ui, setter, state),
+                            Page::Vox => xpages::vox_page(&mut page_ui, setter, state),
+                            Page::Mod => xpages::mod_page(&mut page_ui, setter, state),
                             Page::Fx => fx_page(&mut page_ui, setter, state),
+                            Page::Shape => xpages::shape_page(&mut page_ui, setter, state),
+                            Page::Space => xpages::space_page(&mut page_ui, setter, state),
                         }
                     }
                     ui.add_space(6.0);
@@ -611,13 +650,22 @@ fn settings_window(ctx: &egui::Context, st: &mut EditorState) {
 
 fn tabs(ui: &mut Ui, st: &mut EditorState) {
     ui.horizontal(|ui| {
-        for (page, name, color) in [
-            (Page::Sound, "SOUND", EMBER),
-            (Page::Groove, "GROOVE", TEAL),
-            (Page::Fx, "FX", VIOLET),
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (page, name, color, tip) in [
+            (Page::Sound, "SOUND", EMBER, "Oscillators, filter, envelopes"),
+            (Page::Groove, "GROOVE", TEAL, "Trance gate, pitch sequencer, sidechain, LFOs"),
+            (Page::Seq, "SEQ", LIME, "Modulation lanes, pattern evolution, accent engine"),
+            (Page::Kick, "KICK", AMBER, "Kick designer, rumble engine, sub harmonic"),
+            (Page::Perc, "PERC", AMBER, "Tribal percussion sequencer and physical resonator"),
+            (Page::Vox, "VOX", SKY, "Vocal synthesis, vocal sequencer, ritual engine"),
+            (Page::Mod, "MOD", VIOLET, "Mod matrix, preset morph, motion recorder, variations"),
+            (Page::Fx, "FX", VIOLET, "Drive, phaser, delay, reverb"),
+            (Page::Shape, "SHAPE", ROSE, "Transient designer, wavefolder, metallic shifter, multiband drive"),
+            (Page::Space, "SPACE", TEAL, "Granular, spectral freeze, stereo motion, mixer"),
         ] {
             let active = st.page == page && !st.browser_open;
-            let (r, resp) = ui.allocate_exact_size(vec2(120.0, 26.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(106.0, 26.0), Sense::click());
+            let resp = resp.on_hover_text(tip);
             let p = ui.painter();
             p.rect_filled(r, 5, if active { PANEL_HI } else { PANEL });
             if active {
@@ -1694,11 +1742,16 @@ fn groove_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
                     knob(ui, s, &p.sc_hold, "Hold", ROSE);
                     knob(ui, s, &p.sc_threshold, "Thresh", ROSE);
                 });
-                if p.sc_mode.value() != SidechainMode::Internal {
-                    small(
+                match p.sc_mode.value() {
+                    SidechainMode::External | SidechainMode::Both => small(
                         ui,
                         "External: route a kick to Stampede's sidechain input in the FL mixer.",
-                    );
+                    ),
+                    SidechainMode::Kick => small(
+                        ui,
+                        "Ducks on every hit of the built-in kick (KICK page). The kick itself stays dry.",
+                    ),
+                    SidechainMode::Internal => {}
                 }
             },
         );
@@ -2362,7 +2415,7 @@ fn browser(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
                     }),
                 )
                 .fill(if sel { EMBER } else { PANEL_HI })
-                .min_size(vec2(176.0, 30.0));
+                .min_size(vec2(176.0, 24.0));
                 if ui.add(b).clicked() {
                     st.browser_cat = i;
                 }
@@ -2486,143 +2539,82 @@ fn footer(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
     let lfo_pos = |i: usize| sh.lfo_phase[i].load(Ordering::Relaxed).rem_euclid(1.0);
 
     ui.horizontal(|ui| {
-        // The rack: one lit tile per module; click a tile to switch the module.
-        let tiles: [(&str, Icon, &BoolParam, Color32, f32); 15] = [
-            (
-                "OSC A",
-                Icon::Saw,
-                &p.osc_a.on,
-                EMBER,
-                voiced(p.osc_a.on.value()),
-            ),
-            (
-                "OSC B",
-                Icon::Square,
-                &p.osc_b.on,
-                AMBER,
-                voiced(p.osc_b.on.value()),
-            ),
+        // The rack: one lit tile per module (two rows); click a tile to switch the module.
+        let x = &p.x;
+        let lit = |v: f32| v.clamp(0.0, 1.0);
+        let lanes_lvl = (0..4).map(|i| sh.lane_value[i].load(Ordering::Relaxed)).fold(0.0f32, f32::max);
+        let perc_lvl = (0..6).map(|i| sh.perc_flash[i].load(Ordering::Relaxed)).fold(0.0f32, f32::max);
+        let tiles: Vec<(&str, Icon, &BoolParam, Color32, f32)> = vec![
+            ("OSC A", Icon::Saw, &p.osc_a.on, EMBER, voiced(p.osc_a.on.value())),
+            ("OSC B", Icon::Square, &p.osc_b.on, AMBER, voiced(p.osc_b.on.value())),
             ("SUB", Icon::Sub, &p.sub_on, LIME, voiced(p.sub_on.value())),
-            (
-                "NOISE",
-                Icon::Noise,
-                &p.noise_on,
-                SKY,
-                voiced(p.noise_on.value()),
-            ),
-            (
-                "FILTER",
-                Icon::Filter,
-                &p.filter_on,
-                TEAL,
-                (sh.cutoff_hz.load(Ordering::Relaxed) / 20000.0).sqrt(),
-            ),
-            (
-                "P.ENV",
-                Icon::Env,
-                &p.pitch_env_on,
-                VIOLET,
-                sh.pitch_env.load(Ordering::Relaxed).abs().min(1.0),
-            ),
+            ("NOISE", Icon::Noise, &p.noise_on, SKY, voiced(p.noise_on.value())),
+            ("FILTER", Icon::Filter, &p.filter_on, TEAL, (sh.cutoff_hz.load(Ordering::Relaxed) / 20000.0).sqrt()),
+            ("P.ENV", Icon::Env, &p.pitch_env_on, VIOLET, sh.pitch_env.load(Ordering::Relaxed).abs().min(1.0)),
             ("LFO 1", Icon::Lfo, &p.lfo1.on, SKY, lfo_pos(0)),
             ("LFO 2", Icon::Lfo, &p.lfo2.on, AMBER, lfo_pos(1)),
-            (
-                "GATE",
-                Icon::Gate,
-                &p.gate_on,
-                LIME,
-                sh.gate_level.load(Ordering::Relaxed) * amp.min(1.0),
-            ),
+            ("GATE", Icon::Gate, &p.gate_on, LIME, sh.gate_level.load(Ordering::Relaxed) * amp.min(1.0)),
             ("P.SEQ", Icon::Steps, &p.pitch_seq_on, VIOLET, amp),
-            (
-                "PUMP",
-                Icon::Pump,
-                &p.sc_on,
-                ROSE,
-                1.0 - sh.duck.load(Ordering::Relaxed),
-            ),
-            (
-                "DRIVE",
-                Icon::Drive,
-                &p.drive_on,
-                EMBER,
-                sh.drive_level.load(Ordering::Relaxed),
-            ),
-            (
-                "PHASER",
-                Icon::Phaser,
-                &p.phaser_on,
-                VIOLET,
-                voiced(p.phaser_on.value()),
-            ),
-            (
-                "DELAY",
-                Icon::Delay,
-                &p.delay_on,
-                SKY,
-                sh.delay_level.load(Ordering::Relaxed),
-            ),
-            (
-                "REVERB",
-                Icon::Reverb,
-                &p.reverb_on,
-                TEAL,
-                sh.reverb_level.load(Ordering::Relaxed),
-            ),
+            ("PUMP", Icon::Pump, &p.sc_on, ROSE, 1.0 - sh.duck.load(Ordering::Relaxed)),
+            ("DRIVE", Icon::Drive, &p.drive_on, EMBER, sh.drive_level.load(Ordering::Relaxed)),
+            ("PHASER", Icon::Phaser, &p.phaser_on, VIOLET, voiced(p.phaser_on.value())),
+            ("DELAY", Icon::Delay, &p.delay_on, SKY, sh.delay_level.load(Ordering::Relaxed)),
+            ("REVERB", Icon::Reverb, &p.reverb_on, TEAL, sh.reverb_level.load(Ordering::Relaxed)),
+            ("SYNTH", Icon::Saw, &x.mixer.synth_on, EMBER, amp),
+            ("KICK", Icon::Pump, &x.kick.on, AMBER, sh.kick_env.load(Ordering::Relaxed)),
+            ("RUMBLE", Icon::Reverb, &x.rumble.on, VIOLET, lit(sh.rumble_level.load(Ordering::Relaxed) * 4.0)),
+            ("SUB+", Icon::Sub, &x.subharm.on, LIME, lit(sh.sub_level.load(Ordering::Relaxed) * 8.0)),
+            ("PERC", Icon::Steps, &x.perc.on, AMBER, perc_lvl),
+            ("RESO", Icon::Filter, &x.reso.on, TEAL, lit(sh.reso_level.load(Ordering::Relaxed) * 5.0)),
+            ("VOCAL", Icon::Sub, &x.vox.on, SKY, lit(sh.vox_level.load(Ordering::Relaxed) * 6.0)),
+            ("RITUAL", Icon::Gate, &x.ritual.on, ROSE, lit(sh.vox_level.load(Ordering::Relaxed) * 6.0)),
+            ("LANE 1", Icon::Steps, &x.lanes[0].on, LIME, lanes_lvl),
+            ("EVOLVE", Icon::Lfo, &x.evolve.on, VIOLET, (sh.beat.load(Ordering::Relaxed) / 16.0).fract()),
+            ("ACCENT", Icon::Env, &x.accent.on, ROSE, sh.accent.load(Ordering::Relaxed)),
+            ("TRANS", Icon::Env, &x.transient.on, SKY, lit(sh.transient_gain.load(Ordering::Relaxed))),
+            ("FOLD", Icon::Drive, &x.fold.on, EMBER, lit(sh.fold_level.load(Ordering::Relaxed) * 4.0)),
+            ("METAL", Icon::Phaser, &x.metal.on, TEAL, lit(sh.metal_level.load(Ordering::Relaxed) * 6.0)),
+            ("MB DRV", Icon::Drive, &x.mbdrive.on, ROSE, lit(sh.mb_level[1].load(Ordering::Relaxed) * 20.0)),
+            ("GRAIN", Icon::Noise, &x.granular.on, VIOLET, lit(sh.grain_level.load(Ordering::Relaxed) * 3.0)),
+            ("FREEZE", Icon::Filter, &x.freeze.on, SKY, lit(sh.freeze_level.load(Ordering::Relaxed) * 4.0)),
+            ("MOTION", Icon::Lfo, &x.stereo.on, TEAL, sh.motion_pan.load(Ordering::Relaxed).abs()),
         ];
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (name, icon, param, col, lvl) in tiles {
-            let (r, resp) = ui.allocate_exact_size(vec2(54.0, 58.0), Sense::click());
-            let on = param.value();
-            if resp.clicked() {
-                s.begin_set_parameter(param);
-                s.set_parameter(param, !on);
-                s.end_set_parameter(param);
+        let per_row = tiles.len().div_ceil(2);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            for row in tiles.chunks(per_row) {
+                ui.horizontal(|ui| {
+                    for (name, icon, param, col, lvl) in row {
+                        let (name, icon, param, col, lvl) = (*name, *icon, *param, *col, *lvl);
+                        let (r, resp) = ui.allocate_exact_size(vec2(47.0, 27.0), Sense::click());
+                        let on = param.value();
+                        if resp.clicked() {
+                            s.begin_set_parameter(param);
+                            s.set_parameter(param, !on);
+                            s.end_set_parameter(param);
+                        }
+                        let pt = ui.painter();
+                        let lvl = lvl.clamp(0.0, 1.0);
+                        pt.rect_filled(r, 5, if on { PANEL_HI } else { PANEL });
+                        if on && lvl > 0.02 && !matches!(icon, Icon::Lfo) {
+                            pt.rect_stroke(r.expand(1.0), 6, stroke(1.0 + 1.5 * lvl, col.gamma_multiply(0.6 * lvl)), StrokeKind::Outside);
+                        }
+                        pt.rect_stroke(r, 5, stroke(1.0, if on { col.gamma_multiply(0.7) } else { EDGE }), StrokeKind::Inside);
+                        let icon_r = Rect::from_min_size(r.min + vec2(2.0, 0.0), vec2(r.width() - 4.0, 16.0));
+                        draw_icon(pt, icon_r, icon, if on { col } else { DIM.gamma_multiply(0.5) }, if on { lvl } else { 0.0 }, t);
+                        pt.circle_filled(pos2(r.left() + 5.0, r.bottom() - 6.0), 2.0, if on { col } else { EDGE });
+                        pt.text(
+                            pos2(r.center().x + 3.0, r.bottom() - 6.0),
+                            Align2::CENTER_CENTER,
+                            name,
+                            FontId::proportional(8.0),
+                            if on { TEXT } else { DIM },
+                        );
+                        resp.on_hover_text(format!("{name}: click to switch {}", if on { "off" } else { "on" }));
+                    }
+                });
             }
-            let pt = ui.painter();
-            let lvl = lvl.clamp(0.0, 1.0);
-            pt.rect_filled(r, 6, if on { PANEL_HI } else { PANEL });
-            if on && lvl > 0.02 && !matches!(icon, Icon::Lfo) {
-                pt.rect_stroke(
-                    r.expand(1.0),
-                    7,
-                    stroke(1.0 + 2.0 * lvl, col.gamma_multiply(0.6 * lvl)),
-                    StrokeKind::Outside,
-                );
-            }
-            pt.rect_stroke(
-                r,
-                6,
-                stroke(1.0, if on { col.gamma_multiply(0.7) } else { EDGE }),
-                StrokeKind::Inside,
-            );
-            let icon_r = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(r.width() - 12.0, 30.0));
-            let anim = if on { lvl } else { 0.0 };
-            draw_icon(
-                pt,
-                icon_r,
-                icon,
-                if on { col } else { DIM.gamma_multiply(0.6) },
-                anim,
-                t,
-            );
-            pt.circle_filled(
-                pos2(r.left() + 7.0, r.bottom() - 9.0),
-                2.5,
-                if on { col } else { EDGE },
-            );
-            pt.text(
-                pos2(r.center().x + 3.0, r.bottom() - 9.0),
-                Align2::CENTER_CENTER,
-                name,
-                FontId::proportional(9.0),
-                if on { TEXT } else { DIM },
-            );
-            resp.on_hover_text(format!(
-                "{name}: click to switch {}",
-                if on { "off" } else { "on" }
-            ));
-        }
+        });
 
         // Scope
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());

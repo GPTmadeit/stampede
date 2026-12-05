@@ -2,8 +2,19 @@
 //! it can be rendered offline in tests.
 
 use crate::dsp::*;
+use crate::engines::kick::{Kick, KickSnap};
+use crate::engines::perc::{LaneSnap, PercVoice};
+use crate::engines::procs::*;
+use crate::engines::resonator::{ResoSnap, Resonator};
+use crate::engines::rumble::{Rumble, RumbleSnap};
+use crate::engines::texture::{FreezeSnap, GrainSnap, Granular, SpectralFreeze};
+use crate::engines::vocal::{Vocal, VoxMods, VoxSnap};
+use crate::modbus::{lfo_dest, ModBus, Sources};
 use crate::params::*;
+use crate::patterns::{EvolveSnap, LaneId, LaneShape, Patterns, Step};
+use crate::seq::{Hit, ModLane, TrigLane, TrigSettings};
 use crate::shared::{Shared, SCOPE_LEN};
+use crate::xparams::*;
 use nih_plug::prelude::*;
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::Ordering;
@@ -76,37 +87,6 @@ impl LfoSnap {
             amount: p.amount.value(),
             retrig: p.retrig.value(),
             phase: p.phase.value() / 360.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Mods {
-    cutoff: f32, // octaves
-    pitch: f32,  // semitones
-    pitch_b: f32,
-    pw: f32,
-    shape: f32,
-    fm: f32,
-    res: f32,
-    volume: f32,
-    pan: f32,
-    drive: f32,
-}
-
-impl Mods {
-    fn add(&mut self, dest: LfoDest, v: f32) {
-        match dest {
-            LfoDest::Cutoff => self.cutoff += v * 4.0,
-            LfoDest::Pitch => self.pitch += v * 12.0,
-            LfoDest::OscBPitch => self.pitch_b += v * 12.0,
-            LfoDest::PulseWidth => self.pw += v * 0.45,
-            LfoDest::Shape => self.shape += v,
-            LfoDest::Fm => self.fm += v,
-            LfoDest::Resonance => self.res += v,
-            LfoDest::Volume => self.volume += v,
-            LfoDest::Pan => self.pan += v,
-            LfoDest::Drive => self.drive += v,
         }
     }
 }
@@ -214,6 +194,44 @@ pub struct Engine {
     delay_meter: f32,
     reverb_meter: f32,
     scope_decim: u32,
+
+    // ---- expansion
+    patterns: Box<Patterns>,
+    pattern_rev: u32,
+    pattern_poll: u32,
+    kick: Kick,
+    kick_last_step: i64,
+    last_kick_beat: f64,
+    rumble: Rumble,
+    reso: Resonator,
+    perc: [PercVoice; PERC_LANES],
+    perc_rng: Rng,
+    vocal: Vocal,
+    transient: Transient,
+    fold: Fold,
+    metal: Metal,
+    mbdrive: MbDrive,
+    stereo: StereoMotion,
+    subharm: SubHarm,
+    granular: Granular,
+    freeze: SpectralFreeze,
+    perc_lanes: [TrigLane; PERC_LANES],
+    vox_lane: TrigLane,
+    mod_lanes: [ModLane; MOD_LANES],
+    accent_env: f32,
+    perc_hit_env: f32,
+    rand_val: f32,
+    rand_target: f32,
+    rand_step: i64,
+    mix_follow: Follower,
+    aux_follow: Follower,
+    last_velocity: f32,
+    last_note: f32,
+    newest_pitch_hz: Option<f32>,
+    sources: Sources,
+    last_out: f32,
+    trig_counter: u32,
+    held_notes: u32,
 }
 
 /// Values that only change once per block.
@@ -250,7 +268,11 @@ struct BlockSnap {
 impl Engine {
     pub fn new(params: Arc<StampedeParams>, shared: Arc<Shared>, sr: f32) -> Self {
         let dl = (MAX_DELAY_SECONDS * sr) as usize + 8;
+        let patterns = Box::new(*params.patterns.read());
+        let pattern_rev = shared.pattern_rev.load(Ordering::Acquire);
         Self {
+            patterns,
+            pattern_rev,
             params,
             shared,
             sr,
@@ -290,6 +312,48 @@ impl Engine {
             delay_meter: 0.0,
             reverb_meter: 0.0,
             scope_decim: 0,
+            pattern_poll: 0,
+            held_notes: 0,
+            kick: Kick::new(sr),
+            kick_last_step: i64::MIN,
+            last_kick_beat: -1000.0,
+            rumble: Rumble::new(sr),
+            reso: Resonator::new(sr),
+            perc: [PercVoice::default(); PERC_LANES],
+            perc_rng: Rng::new(0x9E2C),
+            vocal: Vocal::new(sr),
+            transient: Transient::new(sr),
+            fold: Fold::new(),
+            metal: Metal::new(sr),
+            mbdrive: MbDrive::new(sr),
+            stereo: StereoMotion::new(sr),
+            subharm: SubHarm::new(sr),
+            granular: Granular::new(sr),
+            freeze: SpectralFreeze::new(sr),
+            perc_lanes: std::array::from_fn(|i| TrigLane::new(LaneId::Perc(i))),
+            vox_lane: TrigLane::new(LaneId::Vox),
+            mod_lanes: std::array::from_fn(|i| ModLane::new(LaneId::Mod(i))),
+            accent_env: 0.0,
+            perc_hit_env: 0.0,
+            rand_val: 0.0,
+            rand_target: 0.0,
+            rand_step: i64::MIN,
+            mix_follow: {
+                let mut f = Follower::default();
+                f.set(5.0, 150.0, sr);
+                f
+            },
+            aux_follow: {
+                let mut f = Follower::default();
+                f.set(2.0, 120.0, sr);
+                f
+            },
+            last_velocity: 0.0,
+            last_note: 60.0,
+            newest_pitch_hz: None,
+            sources: Sources::default(),
+            last_out: 0.0,
+            trig_counter: 0,
         }
     }
 
@@ -305,6 +369,19 @@ impl Engine {
         }
         self.reverb.clear();
         self.shared.clear_notes();
+        self.kick.reset();
+        self.rumble.reset();
+        self.reso.reset();
+        self.perc = [PercVoice::default(); PERC_LANES];
+        self.vocal.reset();
+        self.metal.reset();
+        self.granular.clear();
+        self.freeze.clear();
+        for l in self.perc_lanes.iter_mut() {
+            l.reset();
+        }
+        self.vox_lane.reset();
+        self.accent_env = 0.0;
     }
 
     /// Called once per host buffer with the transport state.
@@ -348,14 +425,21 @@ impl Engine {
         let p = self.params.clone();
         let mode = p.voice_mode.value();
         let fresh = !self.any_sounding();
-        if fresh && !self.host_playing {
+        if fresh && self.held_notes == 0 && !self.host_playing {
             // When jamming with the transport stopped, gate/sidechain/sequencer start on the note.
             self.free_beat = 0.0;
         }
+        self.held_notes += 1;
         for (i, l) in [&p.lfo1, &p.lfo2].iter().enumerate() {
             if l.retrig.value() && (fresh || mode == VoiceMode::Poly) {
                 self.lfo_phase[i] = 0.0;
             }
+        }
+        if self.expansion_note_on(note, velocity) {
+            return;
+        }
+        if !p.x.mixer.synth_on.value() {
+            return;
         }
 
         let intervals = p.chord.value().intervals();
@@ -422,8 +506,72 @@ impl Engine {
         self.last_pitch = Some(note as f32);
     }
 
+    /// MIDI for the kick, resonator, vocal and percussion. Returns true when the note was used by
+    /// the percussion MIDI map and must not also play the synth.
+    fn expansion_note_on(&mut self, note: u8, velocity: f32) -> bool {
+        let p = self.params.clone();
+        let x = &p.x;
+        let sr = self.sr;
+        self.last_velocity = velocity;
+        self.last_note = note as f32;
+        if x.accent.on.value() && x.accent.src_velocity.value() && velocity > 0.8 {
+            self.accent_env = 1.0;
+        }
+        if x.perc.on.value() && x.perc.midi.value() && (60..60 + PERC_LANES as u8).contains(&note) {
+            let lane = (note - 60) as usize;
+            let s = LaneSnap::read(&x.perc_lanes[lane]);
+            self.perc[lane].trigger(&s, velocity, if velocity > 0.8 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, sr);
+            self.perc_hit_env = 1.0;
+            return true;
+        }
+        if x.kick.on.value() && matches!(x.kick.trigger.value(), KickTrigger::Midi | KickTrigger::Both) {
+            let ks = KickSnap::read(&x.kick, sr);
+            self.kick.trigger(&ks, velocity, Some(note));
+            self.last_kick_beat = self.beat;
+            self.on_kick_hit(velocity);
+        }
+        if x.reso.on.value() {
+            let rs = ResoSnap::read(&x.reso);
+            if rs.takes_midi() {
+                self.reso.trigger(&rs, velocity, Some(note), 0.0);
+            }
+        }
+        if x.vox.on.value() {
+            let vs = VoxSnap::read(&x.vox, &x.vox_layers, &x.ritual, sr);
+            if vs.takes_midi() {
+                self.vocal.note_on(&vs, note, velocity);
+            }
+        }
+        if x.subharm.on.value() && x.subharm.source.value() == SubSource::Synth {
+            let ss = SubSnap::read(&x.subharm, sr);
+            self.subharm.trigger(&ss);
+        }
+        false
+    }
+
+    /// Things that follow every kick hit (resonator excitation, sub harmonic phase lock).
+    fn on_kick_hit(&mut self, vel: f32) {
+        let x = &self.params.x;
+        if x.reso.on.value() {
+            let rs = ResoSnap::read(&x.reso);
+            if rs.takes_kick() {
+                self.reso.trigger(&rs, vel, None, 0.0);
+            }
+        }
+        if x.subharm.on.value() && x.subharm.source.value() == SubSource::Kick {
+            let ss = SubSnap::read(&x.subharm, self.sr);
+            self.subharm.trigger(&ss);
+        }
+    }
+
     pub fn note_off(&mut self, note: u8, voice_id: Option<i32>) {
         self.shared.set_note(note, false);
+        self.held_notes = self.held_notes.saturating_sub(1);
+        if self.params.x.vox.on.value() {
+            let x = &self.params.x;
+            let vs = VoxSnap::read(&x.vox, &x.vox_layers, &x.ritual, self.sr);
+            self.vocal.note_off(&vs, note);
+        }
         let mode = self.params.voice_mode.value();
         if mode != VoiceMode::Poly {
             self.held.retain(|&n| n != note);
@@ -464,6 +612,8 @@ impl Engine {
         }
         self.held.clear();
         self.shared.clear_notes();
+        self.held_notes = 0;
+        self.vocal.all_off();
     }
 
     fn alloc_voice(&mut self) -> usize {
@@ -572,6 +722,19 @@ impl Engine {
         }
     }
 
+    /// Re-reads the step data when the editor changed it (or every couple of seconds, which also
+    /// covers a host restoring state while the engine keeps running).
+    fn refresh_patterns(&mut self) {
+        let rev = self.shared.pattern_rev.load(Ordering::Acquire);
+        self.pattern_poll = self.pattern_poll.wrapping_add(1);
+        if rev != self.pattern_rev || self.pattern_poll % 1500 == 0 {
+            if let Some(g) = self.params.patterns.try_read() {
+                *self.patterns = *g;
+                self.pattern_rev = rev;
+            }
+        }
+    }
+
     /// Renders `out_l/out_r` (overwriting) for one event-free stretch. `aux` is the optional
     /// sidechain input (mono-summed by the caller).
     pub fn render(&mut self, out_l: &mut [f32], out_r: &mut [f32], aux: Option<&[f32]>) {
@@ -579,6 +742,8 @@ impl Engine {
         let sr = self.sr;
         let s = self.snapshot();
         let p = self.params.clone();
+        let x = &p.x;
+        self.refresh_patterns();
 
         // Envelope settings are block-rate.
         let ae = (p.amp_env.attack.value(), p.amp_env.decay.value(), p.amp_env.sustain.value(), p.amp_env.release.value());
@@ -662,6 +827,137 @@ impl Engine {
         let reverb_hp = onepole_coef(p.reverb_lowcut.value(), sr);
         let width = p.width.value();
 
+        // ---- expansion snapshots
+        let synth_on = x.mixer.synth_on.value();
+        let synth_lvl = x.mixer.synth_level.value();
+        let (syn_pl, syn_pr) = pan_gains(x.mixer.synth_pan.value());
+        let drums_lvl = x.mixer.drums_level.value();
+        let (dr_pl, dr_pr) = pan_gains(x.mixer.drums_pan.value());
+        let vox_lvl = x.mixer.vox_level.value();
+        let (vx_pl, vx_pr) = pan_gains(x.mixer.vox_pan.value());
+        let (rb_pl, rb_pr) = pan_gains(x.mixer.rumble_pan.value());
+        let perc_send = x.mixer.perc_fx.value();
+        let safety = x.mixer.safety.value();
+
+        let ks = KickSnap::read(&x.kick, sr);
+        let kick_trig = x.kick.trigger.value();
+        let kick_beats = x.kick.division.value().beats();
+        let rs = RumbleSnap::read(&x.rumble, sr);
+        if rs.on {
+            self.rumble.set_split(x.rumble.mb_split.value());
+        }
+        let res = ResoSnap::read(&x.reso);
+        let perc_on = x.perc.on.value();
+        let perc_lvl = x.perc.level.value();
+        let perc_acc = x.perc.accent.value();
+        let lane_snap: [LaneSnap; PERC_LANES] = std::array::from_fn(|i| LaneSnap::read(&x.perc_lanes[i]));
+        let vs = VoxSnap::read(&x.vox, &x.vox_layers, &x.ritual, sr);
+        let ts = TransientSnap::read(&x.transient, sr);
+        let fs = FoldSnap::read(&x.fold, sr);
+        let ms = MetalSnap::read(&x.metal);
+        let mbs = MbSnap::read(&x.mbdrive);
+        let sms = MotionSnap::read(&x.stereo);
+        let shs = SubSnap::read(&x.subharm, sr);
+        let gs = GrainSnap::read(&x.granular);
+        let frs = FreezeSnap::read(&x.freeze);
+
+        let ev_all = EvolveSnap::read(&x.evolve);
+        let ev_beats = x.evolve.interval.value().beats();
+        let ev_off = EvolveSnap { on: false, ..ev_all };
+        let ev_lanes = if x.evolve.lanes.value() { ev_all } else { ev_off };
+        let ev_perc = if x.evolve.perc.value() { ev_all } else { ev_off };
+        let ev_vox = if x.evolve.vox.value() { ev_all } else { ev_off };
+        let seed = x.evolve.seed.value() as u32;
+        let ritual = vs.ritual;
+        let organic = ritual.organic;
+        let perc_swing = x.perc.swing.value() as f64;
+        let perc_hum = x.perc.humanize.value();
+        let perc_var = x.perc.variation.value();
+        let perc_set: [(TrigSettings, f64); PERC_LANES] = std::array::from_fn(|i| {
+            let l = &x.perc_lanes[i];
+            (
+                TrigSettings {
+                    shape: LaneShape {
+                        len: l.length.value().max(1) as usize,
+                        mode: l.mode.value(),
+                        hits: l.hits.value().max(0) as usize,
+                        rotation: l.rotation.value().max(0) as usize,
+                        random: 0.5,
+                    },
+                    swing: perc_swing,
+                    humanize: (l.humanize.value() + perc_hum + organic).min(1.0),
+                    variation: (perc_var + organic * 0.5).min(1.0),
+                    seed,
+                    generation: 0,
+                },
+                l.division.value().beats(),
+            )
+        });
+        let vseq_on = x.vox_seq.on.value() && vs.on && vs.takes_seq();
+        let vox_set = TrigSettings {
+            shape: LaneShape {
+                len: x.vox_seq.length.value().max(1) as usize,
+                mode: x.vox_seq.mode.value(),
+                hits: x.vox_seq.hits.value().max(0) as usize,
+                rotation: x.vox_seq.rotation.value().max(0) as usize,
+                random: 0.5,
+            },
+            swing,
+            humanize: (x.vox_seq.humanize.value() + organic).min(1.0),
+            variation: 0.0,
+            seed,
+            generation: 0,
+        };
+        let vox_beats = x.vox_seq.division.value().beats();
+        let lane_cfg: [(bool, ModDest, f32, TrigSettings, f64, f32); MOD_LANES] = std::array::from_fn(|i| {
+            let l = &x.lanes[i];
+            (
+                l.on.value(),
+                l.dest.value(),
+                l.depth.value(),
+                TrigSettings {
+                    shape: LaneShape {
+                        len: l.length.value().max(1) as usize,
+                        mode: l.mode.value(),
+                        hits: l.hits.value().max(0) as usize,
+                        rotation: l.rotation.value().max(0) as usize,
+                        random: l.random.value(),
+                    },
+                    swing,
+                    humanize: l.humanize.value(),
+                    variation: 0.0,
+                    seed,
+                    generation: 0,
+                },
+                l.division.value().beats(),
+                smooth_coef(l.smooth.value(), sr),
+            )
+        });
+        let acc_on = x.accent.on.value();
+        let acc_coef = smooth_coef(x.accent.decay.value() / 3.0, sr);
+        let acc = [
+            x.accent.volume.value(),
+            x.accent.cutoff.value(),
+            x.accent.drive.value(),
+            x.accent.pitch.value(),
+            x.accent.transient.value(),
+            x.accent.fm.value(),
+            x.accent.vox_intensity.value(),
+            x.accent.breath.value(),
+            x.accent.resonance.value(),
+        ];
+        let acc_src = (x.accent.src_lanes.value(), x.accent.src_perc.value(), x.accent.src_vox.value());
+        let acc_to = (x.accent.to_synth.value(), x.accent.to_kick.value(), x.accent.to_perc.value(), x.accent.to_vox.value());
+        let matrix: [(ModSource, ModDest, f32); MATRIX_SLOTS] =
+            std::array::from_fn(|i| (x.matrix[i].source.value(), x.matrix[i].dest.value(), x.matrix[i].amount.value()));
+        let motion: [(bool, ModDest, f32, f64, Option<f64>); MOTION_SLOTS] = std::array::from_fn(|i| {
+            let m = &x.motion[i];
+            (m.play.value(), m.dest.value(), m.depth.value(), m.length.value().beats(), m.quantize.value().beats())
+        });
+        let kick_wants_lane1 = ks.on && kick_trig == KickTrigger::Lane1;
+        let seq_running = self.host_playing || self.held_notes > 0;
+        let lanes_any = lane_cfg.iter().any(|l| l.0);
+
         let beat_inc = self.bpm / 60.0 / sr as f64;
         let host_start = self.host_beat;
 
@@ -670,6 +966,8 @@ impl Engine {
         let mut pitch_meter = 0.0f32;
         let mut cutoff_meter = s.cutoff;
         let mut newest_age = 0u64;
+        let mut generation = 0u32;
+        let mut matrix_vals = [0.0f32; MATRIX_SLOTS];
 
         for i in 0..n {
             // ---- clock
@@ -681,7 +979,7 @@ impl Engine {
             self.beat = beat;
 
             // ---- LFOs
-            let mut mods = Mods::default();
+            let mut mods = ModBus::default();
             for l in 0..2 {
                 let ls = &s.lfo[l];
                 let phase = if ls.sync && !ls.retrig {
@@ -703,12 +1001,228 @@ impl Engine {
                 self.lfo_val[l] = v;
                 if ls.on {
                     let amt = if l == 0 { ls.amount + self.mod_wheel * ls.amount.signum().max(0.0) } else { ls.amount };
-                    mods.add(ls.dest, v * amt);
+                    mods.add(lfo_dest(ls.dest), v * amt);
                 }
             }
             // Mod wheel: classic vibrato.
             self.vibrato_phase = (self.vibrato_phase + 5.5 / sr).fract();
             let vibrato = self.mod_wheel * 0.6 * (self.vibrato_phase * TAU).sin();
+
+            // ---- expansion sequencers
+            generation = if ev_all.on { (beat / ev_beats).floor().max(0.0) as u32 } else { 0 };
+            let mut kick_hit = false;
+            let mut kick_hit_vel = 1.0f32;
+            if lanes_any {
+                for li in 0..MOD_LANES {
+                    let (on, dest, depth, mut set, beats, smooth) = lane_cfg[li];
+                    if !on {
+                        continue;
+                    }
+                    set.generation = generation;
+                    let pos = beat / beats;
+                    let lane = self.patterns.lanes[li];
+                    let (v, accent) = self.mod_lanes[li].tick(pos, &lane, &set, &ev_lanes, smooth, smooth * 0.08);
+                    if accent && acc_on && acc_src.0 {
+                        self.accent_env = 1.0;
+                    }
+                    // Volume lanes act like a gate (full step = untouched); others add.
+                    let c = if dest == ModDest::Volume { (v - 1.0) * depth.abs() } else { v * depth };
+                    mods.add(dest, c);
+                }
+            }
+            if seq_running {
+                if perc_on || kick_wants_lane1 {
+                    for li in 0..PERC_LANES {
+                        if !(lane_snap[li].on || (li == 0 && kick_wants_lane1)) {
+                            continue;
+                        }
+                        let (mut set, beats) = perc_set[li];
+                        set.generation = generation;
+                        let lane = self.patterns.perc[li];
+                        let mut hits = [None::<Hit>; 6];
+                        let mut nh = 0;
+                        self.perc_lanes[li].advance(beat / beats, &lane, &set, &ev_perc, |h| {
+                            if nh < hits.len() {
+                                hits[nh] = Some(h);
+                                nh += 1;
+                            }
+                        });
+                        for h in hits.iter().take(nh).flatten() {
+                            let mut accent = h.accent;
+                            if ritual.accent_cycle > 1 && h.sub == 0 && (h.k.rem_euclid(ritual.accent_cycle as i64)) == 0 {
+                                accent = true;
+                            }
+                            if accent && acc_on && acc_src.1 {
+                                self.accent_env = 1.0;
+                            }
+                            if li == 0 && kick_wants_lane1 {
+                                kick_hit = true;
+                                kick_hit_vel = h.vel;
+                                continue;
+                            }
+                            if !perc_on {
+                                continue;
+                            }
+                            let a = if accent { perc_acc } else { 0.0 };
+                            let acc_boost = if acc_on && acc_to.2 { self.accent_env * acc[0] } else { 0.0 };
+                            let vel = (h.vel * (1.0 + acc_boost + mods.get(ModDest::PercLevel))).clamp(0.0, 2.0);
+                            self.perc[li].trigger(
+                                &lane_snap[li],
+                                vel,
+                                a,
+                                mods.get(ModDest::PercTune) * 12.0,
+                                mods.get(ModDest::PercDecay),
+                                ritual.poly * ((beat / 3.0).fract() as f32 * TAU).sin() * 0.3,
+                                sr,
+                            );
+                            self.perc_hit_env = 1.0;
+                            if res.on && res.takes_perc(li) {
+                                self.reso.trigger(&res, h.vel, None, lane_snap[li].tune);
+                            }
+                            if vs.on && ritual.perc_trigger == li + 1 && h.sub == 0 {
+                                let r = hash_unit(seed, 0x707, h.k as u32, li as u32);
+                                if r < ritual.perc_prob {
+                                    let vi = h.k.rem_euclid(vox_set.shape.len as i64) as usize;
+                                    let ext = self.patterns.vox_ext[vi];
+                                    let step = Step { on: true, level: h.vel, accent, ..Step::default() };
+                                    let root = self.vox_root(&vs);
+                                    self.vocal.seq_trigger(&vs, &step, &ext, root, beat, beats * 0.9, [true; VOX_LAYERS]);
+                                }
+                            }
+                        }
+                        self.shared.perc_step[li].store(self.perc_lanes[li].cur_idx as i32, Ordering::Relaxed);
+                    }
+                }
+                if vseq_on {
+                    let mut set = vox_set;
+                    set.generation = generation;
+                    let lane = self.patterns.vox;
+                    let mut hits = [None::<Hit>; 6];
+                    let mut nh = 0;
+                    self.vox_lane.advance(beat / vox_beats, &lane, &set, &ev_vox, |h| {
+                        if nh < hits.len() {
+                            hits[nh] = Some(h);
+                            nh += 1;
+                        }
+                    });
+                    for h in hits.iter().take(nh).flatten() {
+                        let ext = self.patterns.vox_ext[h.idx];
+                        let mut accent = h.accent;
+                        if ritual.accent_cycle > 1 && h.k.rem_euclid(ritual.accent_cycle as i64) == 0 {
+                            accent = true;
+                        }
+                        if accent && acc_on && acc_src.2 {
+                            self.accent_env = 1.0;
+                        }
+                        let mask = if ritual.call_response || ritual.style == RitualStyle::CallResponse {
+                            self.trig_counter = self.trig_counter.wrapping_add(1);
+                            if self.trig_counter % 2 == 0 { [true, false] } else { [false, true] }
+                        } else {
+                            [true; VOX_LAYERS]
+                        };
+                        let step = Step { accent, ..h.step };
+                        let root = self.vox_root(&vs);
+                        let gate = vox_beats * (h.step.len as f64).max(0.05) / h.step.ratchet.max(1) as f64;
+                        self.vocal.seq_trigger(&vs, &step, &ext, root, beat, gate, mask);
+                    }
+                    self.shared.vox_step.store(self.vox_lane.cur_idx as i32, Ordering::Relaxed);
+                }
+                if ks.on && matches!(kick_trig, KickTrigger::Internal | KickTrigger::Both) {
+                    let st = (beat / kick_beats).floor() as i64;
+                    if st != self.kick_last_step {
+                        if self.kick_last_step != i64::MIN || (beat / kick_beats).fract() < 0.05 {
+                            kick_hit = true;
+                        }
+                        self.kick_last_step = st;
+                    }
+                }
+            } else {
+                self.kick_last_step = i64::MIN;
+            }
+            if kick_hit && ks.on {
+                let vel = if acc_on && acc_to.1 { (kick_hit_vel * (1.0 + self.accent_env * acc[0])).min(1.0) } else { kick_hit_vel };
+                self.kick.trigger(&ks, vel, None);
+                self.last_kick_beat = beat;
+                self.on_kick_hit(vel);
+            }
+
+            // ---- accent engine
+            self.accent_env -= self.accent_env * acc_coef;
+            if acc_on && self.accent_env > 1e-4 {
+                let a = self.accent_env;
+                if acc_to.0 {
+                    mods.add(ModDest::Volume, a * acc[0]);
+                    mods.add(ModDest::Cutoff, a * acc[1]);
+                    mods.add(ModDest::Drive, a * acc[2]);
+                    mods.add(ModDest::Pitch, a * acc[3] / 6.0);
+                    mods.add(ModDest::Fm, a * acc[5]);
+                    mods.add(ModDest::Resonance, a * acc[8]);
+                }
+                if acc_to.1 {
+                    mods.add(ModDest::KickDrive, a * acc[2]);
+                }
+                if acc_to.3 {
+                    mods.add(ModDest::VoxIntensity, a * acc[6]);
+                    mods.add(ModDest::VoxBreath, a * acc[7]);
+                }
+                mods.add(ModDest::TransientAmt, a * acc[4]);
+            }
+            self.perc_hit_env *= 0.9997;
+
+            // ---- modulation matrix + motion recordings
+            {
+                let src = &mut self.sources.0;
+                src[ModSource::Lfo1.to_index()] = self.lfo_val[0];
+                src[ModSource::Lfo2.to_index()] = self.lfo_val[1];
+                src[ModSource::AmpEnv.to_index()] = amp_meter;
+                src[ModSource::FilterEnv.to_index()] = filt_meter;
+                for li in 0..MOD_LANES {
+                    src[ModSource::Lane1.to_index() + li] = self.mod_lanes[li].value;
+                }
+                src[ModSource::Gate.to_index()] = self.gate_smooth;
+                src[ModSource::VoxSeq.to_index()] = self.vocal.vowel_now / 4.0;
+                src[ModSource::Velocity.to_index()] = self.last_velocity;
+                src[ModSource::Accent.to_index()] = self.accent_env;
+                let rstep = (beat * 4.0).floor() as i64;
+                if rstep != self.rand_step {
+                    self.rand_step = rstep;
+                    self.rand_target = self.perc_rng.bipolar();
+                }
+                self.rand_val += (self.rand_target - self.rand_val) * 0.002;
+                src[ModSource::Random.to_index()] = self.rand_val;
+                src[ModSource::Evolution.to_index()] = hash_unit(seed, 0xE70, generation, 1) * 2.0 - 1.0;
+                src[ModSource::Follower.to_index()] = (self.mix_follow.env * 2.0).min(1.0);
+                let a = aux.map(|a| a[i]).unwrap_or(0.0);
+                src[ModSource::AuxFollower.to_index()] = (self.aux_follow.process(a) * 2.0).min(1.0);
+                src[ModSource::ModWheel.to_index()] = self.mod_wheel;
+                src[ModSource::KickEnv.to_index()] = self.kick.env_out;
+                src[ModSource::PercHits.to_index()] = self.perc_hit_env;
+                src[ModSource::Note.to_index()] = (self.last_note - 60.0) / 24.0;
+                for (mi, m) in motion.iter().enumerate() {
+                    let (play, dest, depth, len, q) = *m;
+                    let b = match q {
+                        Some(g) => (beat / g).floor() * g,
+                        None => beat,
+                    };
+                    let ph = (b / len).rem_euclid(1.0) as f32;
+                    let v = if self.patterns.motion[mi].recorded { self.patterns.motion[mi].at(ph) } else { 0.0 };
+                    src[ModSource::Motion1.to_index() + mi] = v;
+                    if play {
+                        mods.add(dest, v * depth);
+                    }
+                    if i == 0 {
+                        self.shared.motion_phase[mi].store(ph, Ordering::Relaxed);
+                    }
+                }
+            }
+            for (si, (src, dest, amt)) in matrix.iter().enumerate() {
+                if *src == ModSource::Off || *dest == ModDest::None {
+                    continue;
+                }
+                let v = self.sources.0[src.to_index()] * amt;
+                mods.add(*dest, v);
+                matrix_vals[si] = v;
+            }
 
             // ---- step sequencers
             let gate_gain = if gate_on {
@@ -735,10 +1249,20 @@ impl Engine {
             };
 
             // ---- voices
+            let m_cutoff = mods.get(ModDest::Cutoff) * 4.0;
+            let m_pitch = mods.get(ModDest::Pitch) * 12.0;
+            let m_pitch_b = mods.get(ModDest::OscBPitch) * 12.0;
+            let m_pw = mods.get(ModDest::PulseWidth) * 0.45;
+            let m_shape = mods.get(ModDest::Shape);
+            let m_fm = mods.get(ModDest::Fm);
+            let m_res = mods.get(ModDest::Resonance);
+            let m_ring = mods.get(ModDest::Ring);
+            let ring = (s.ring + m_ring).clamp(0.0, 1.0);
             let mut l_sum = 0.0f32;
             let mut r_sum = 0.0f32;
             let bend = self.pitch_bend * s.bend_range;
-            let global_pitch = bend + pseq + mods.pitch + vibrato;
+            let global_pitch = bend + pseq + m_pitch + vibrato;
+            let mut newest_hz = None;
             for v in self.voices.iter_mut() {
                 if !v.active {
                     continue;
@@ -762,11 +1286,11 @@ impl Engine {
                     if !os.on {
                         continue;
                     }
-                    let extra = if o == 1 { mods.pitch_b } else { 0.0 };
+                    let extra = if o == 1 { m_pitch_b } else { 0.0 };
                     let base_hz = 440.0 * 2f32.powf((note_pitch + os.pitch + extra - 69.0) / 12.0);
-                    let pw = (os.pw + mods.pw).clamp(0.03, 0.97);
-                    let shp = (os.shape + mods.shape).clamp(0.0, 1.0);
-                    let fm = (s.fm + mods.fm).clamp(0.0, 1.0);
+                    let pw = (os.pw + m_pw).clamp(0.03, 0.97);
+                    let shp = (os.shape + m_shape).clamp(0.0, 1.0);
+                    let fm = (s.fm + m_fm).clamp(0.0, 1.0);
                     let wave_param = if os.wave == Wave::Fold { shp.max(pw - 0.5) } else { pw };
                     for u in 0..os.unison {
                         let dt = (base_hz * uni_ratio[o][u] / sr).min(0.49);
@@ -782,8 +1306,8 @@ impl Engine {
                         if os.wave != Wave::Fold {
                             x = shape(x, shp);
                         }
-                        if o == 1 && s.ring > 0.0 {
-                            x *= 1.0 - s.ring + s.ring * a_center * 1.4;
+                        if o == 1 && ring > 0.0 {
+                            x *= 1.0 - ring + ring * a_center * 1.4;
                         }
                         phases[u] = (phases[u] + dt).fract();
                         let pan = uni_pan[o][u];
@@ -816,7 +1340,7 @@ impl Engine {
                     let oct = (s.fenv * (1.0 + accent_boost)) * fenv * 7.0
                         + s.key_track * (v.pitch - 60.0) / 12.0
                         + s.fvel * (v.velocity - 0.5) * 4.0
-                        + mods.cutoff;
+                        + m_cutoff;
                     let target = (s.cutoff * 2f32.powf(oct)).clamp(20.0, sr * 0.45);
                     if v.cutoff_smooth < 0.0 {
                         v.cutoff_smooth = target;
@@ -824,7 +1348,7 @@ impl Engine {
                     v.cutoff_smooth += (target - v.cutoff_smooth) * 0.02;
                     let fc = v.cutoff_smooth;
                     let g = (PI * fc / sr).tan();
-                    let res = (s.res + mods.res + accent_boost * 0.25).clamp(0.0, 1.0);
+                    let res = (s.res + m_res + accent_boost * 0.25).clamp(0.0, 1.0);
                     let drive = 1.0 + s.fdrive * 6.0;
                     let mut io = [vl, vr];
                     for ch in 0..2 {
@@ -861,20 +1385,156 @@ impl Engine {
                     amp_meter = amp;
                     filt_meter = fenv;
                     pitch_meter = v.pitch_env;
+                    if !v.released {
+                        newest_hz = Some(440.0 * 2f32.powf((note_pitch - 69.0) / 12.0));
+                    }
                 }
                 if !v.amp.is_active() {
                     v.active = false;
                 }
             }
+            self.newest_pitch_hz = newest_hz;
 
-            let vol = (1.0 + mods.volume).clamp(0.0, 2.0);
-            let pan = mods.pan.clamp(-1.0, 1.0);
+            let vol = (1.0 + mods.get(ModDest::Volume)).clamp(0.0, 2.0);
+            let pan = mods.get(ModDest::Pan).clamp(-1.0, 1.0);
             let mut l = l_sum * 0.35 * vol * gate_gain * (1.0 - pan).min(1.0);
             let mut r = r_sum * 0.35 * vol * gate_gain * (1.0 + pan).min(1.0);
+            if synth_lvl != 1.0 || syn_pl != 1.0 || syn_pr != 1.0 {
+                l *= synth_lvl * syn_pl;
+                r *= synth_lvl * syn_pr;
+            }
+            let synth_mono = (l + r) * 0.5;
+
+            // ---- drums: kick, percussion, resonator
+            let mut kick_out = 0.0f32;
+            if ks.on {
+                kick_out = self.kick.process(
+                    &ks,
+                    mods.get(ModDest::KickPitch) * 12.0,
+                    mods.get(ModDest::KickDrive),
+                    2f32.powf(mods.get(ModDest::KickDecay) * 2.0),
+                ) * ks.level;
+            }
+            let mut perc_l = 0.0f32;
+            let mut perc_r = 0.0f32;
+            if perc_on {
+                for li in 0..PERC_LANES {
+                    if !self.perc[li].active() && self.perc[li].flash <= 0.0 {
+                        continue;
+                    }
+                    let y = self.perc[li].process(&mut self.perc_rng) * lane_snap[li].level * perc_lvl;
+                    let (pl, pr) = pan_gains(lane_snap[li].pan);
+                    perc_l += y * pl;
+                    perc_r += y * pr;
+                }
+            }
+            let mut reso_l = 0.0f32;
+            let mut reso_r = 0.0f32;
+            if res.on {
+                if i % 16 == 0 {
+                    self.reso.retune(
+                        &res,
+                        mods.get(ModDest::ResoFreq) * 12.0,
+                        mods.get(ModDest::ResoDecay),
+                        mods.get(ModDest::ResoBright),
+                    );
+                }
+                let audio = match res.exciter {
+                    crate::xparams::ResoExciter::Synth => synth_mono,
+                    crate::xparams::ResoExciter::Perc => (perc_l + perc_r) * 0.5,
+                    crate::xparams::ResoExciter::External => aux.map(|a| a[i]).unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                let (a, b) = self.reso.process(&res, audio);
+                reso_l = a;
+                reso_r = b;
+            }
+            let mut drums = [
+                kick_out + perc_l + reso_l,
+                kick_out + perc_r + reso_r,
+            ];
+
+            // ---- vocal
+            let mut vox = [0.0f32; 2];
+            if vs.on {
+                let vm = VoxMods {
+                    formant_st: mods.get(ModDest::VoxFormant) * 12.0,
+                    vowel: mods.get(ModDest::VoxVowel) * 4.0,
+                    breath: mods.get(ModDest::VoxBreath),
+                    intensity: mods.get(ModDest::VoxIntensity),
+                    pitch_st: mods.get(ModDest::VoxPitch) * 12.0,
+                };
+                let (a, b) = self.vocal.process(&vs, &vm, aux.map(|a| a[i]).unwrap_or(0.0), beat);
+                vox = [a * vox_lvl * vx_pl, b * vox_lvl * vx_pr];
+            }
+
+            // ---- bus inserts
+            let mut synth = [l, r];
+            let t_amt = mods.get(ModDest::TransientAmt);
+            let fold_m = (mods.get(ModDest::FoldAmount), mods.get(ModDest::FoldBias));
+            let metal_m = (mods.get(ModDest::MetalShift), mods.get(ModDest::MetalMix));
+            for (target, bus) in [
+                (InsertTarget::Synth, &mut synth),
+                (InsertTarget::Drums, &mut drums),
+                (InsertTarget::Vocal, &mut vox),
+            ] {
+                if ts.on && ts.target == target {
+                    *bus = self.transient.process(&ts, *bus, t_amt);
+                }
+                if fs.on && fs.target == target {
+                    *bus = self.fold.process(&fs, *bus, fold_m.0, fold_m.1);
+                }
+                if ms.on && ms.target == target {
+                    *bus = self.metal.process(&ms, *bus, metal_m.0, metal_m.1);
+                }
+            }
+            drums = [drums[0] * drums_lvl * dr_pl, drums[1] * drums_lvl * dr_pr];
+            // Percussion and resonator can be sent through the FX chain; the kick stays dry.
+            let perc_part = [
+                (perc_l + reso_l) * drums_lvl * dr_pl * perc_send,
+                (perc_r + reso_r) * drums_lvl * dr_pr * perc_send,
+            ];
+
+            // ---- rumble
+            let mut rumble = [0.0f32; 2];
+            if rs.on {
+                let input = match rs.source {
+                    RumbleSource::Kick => kick_out,
+                    RumbleSource::External => aux.map(|a| a[i]).unwrap_or(0.0),
+                    RumbleSource::Synth => synth_mono,
+                    RumbleSource::Pulse => 0.0,
+                };
+                let (a, b) = self.rumble.process(
+                    &rs,
+                    input,
+                    kick_hit,
+                    beat,
+                    mods.get(ModDest::RumbleCutoff) * 4.0,
+                    mods.get(ModDest::RumbleFeedback),
+                    mods.get(ModDest::RumbleLevel),
+                );
+                rumble = [a * rb_pl, b * rb_pr];
+            }
+
+            // ---- sub harmonic
+            let mut sub = 0.0f32;
+            if shs.on {
+                let pitch = match shs.source {
+                    SubSource::Kick => Some(self.kick.freq_now),
+                    _ => self.newest_pitch_hz,
+                };
+                let input = synth_mono + (drums[0] + drums[1]) * 0.5;
+                sub = self.subharm.process(&shs, input, pitch, self.held_notes > 0, mods.get(ModDest::SubLevel));
+            }
+
+            // ---- music path: synth + vocal (+ perc send) through the original FX chain
+            let mut l = synth[0] + vox[0] + perc_part[0];
+            let mut r = synth[1] + vox[1] + perc_part[1];
+            let drums_dry = [drums[0] - perc_part[0], drums[1] - perc_part[1]];
 
             // ---- drive
             if drive_on {
-                let amt = (drive_amt + mods.drive).clamp(0.0, 1.0);
+                let amt = (drive_amt + mods.get(ModDest::Drive)).clamp(0.0, 1.0);
                 let g = 1.0 + amt * 24.0;
                 let mut o = [l, r];
                 let crush_rate = 1.0 + amt * 30.0;
@@ -925,7 +1585,27 @@ impl Engine {
                 r = o[1];
             }
 
+            // ---- granular / spectral freeze
+            if gs.on {
+                let o = self.granular.process(
+                    &gs,
+                    [l, r],
+                    beat,
+                    mods.get(ModDest::GrainDensity),
+                    mods.get(ModDest::GrainPosition),
+                    mods.get(ModDest::GrainMix),
+                );
+                l = o[0];
+                r = o[1];
+            }
+            if frs.on {
+                let o = self.freeze.process(&frs, [l, r], mods.get(ModDest::FreezeShift), mods.get(ModDest::FreezeMix));
+                l = o[0];
+                r = o[1];
+            }
+
             // ---- delay
+            let delay_wet_amt = (delay_mix + mods.get(ModDest::DelaySend)).clamp(0.0, 1.0);
             if delay_on || self.delay_meter > 1e-4 {
                 self.delay_time += (delay_target - self.delay_time) * 0.0005;
                 let dl = self.delay[0].read(self.delay_time);
@@ -940,7 +1620,7 @@ impl Engine {
                     self.delay[0].write(input[0] + fbl * delay_fb);
                     self.delay[1].write(input[1] + fbr * delay_fb);
                 }
-                let wet = if delay_on { delay_mix } else { 0.0 };
+                let wet = if delay_on { delay_wet_amt } else { 0.0 };
                 l += dl * wet;
                 r += dr * wet;
                 self.delay_meter = self.delay_meter * 0.9995 + (dl.abs() + dr.abs()) * 0.0005;
@@ -948,6 +1628,7 @@ impl Engine {
 
             // ---- reverb
             if reverb_on {
+                let reverb_mix = (reverb_mix + mods.get(ModDest::ReverbSend)).clamp(0.0, 1.0);
                 let il = self.reverb_hp[0].hp(l, reverb_hp);
                 let ir = self.reverb_hp[1].hp(r, reverb_hp);
                 let (wl, wr) = self.reverb.process(il, ir, reverb_size, reverb_damp);
@@ -959,6 +1640,7 @@ impl Engine {
             }
 
             // ---- width
+            let width = (width + mods.get(ModDest::Width)).clamp(0.0, 2.0);
             let mid = (l + r) * 0.5;
             let side = (l - r) * 0.5 * width;
             l = mid + side;
@@ -967,15 +1649,17 @@ impl Engine {
             // ---- sidechain ducking
             let duck_target = if sc_on {
                 let mut g = 1.0f32;
-                if matches!(sc_mode, SidechainMode::Internal | SidechainMode::Both) {
-                    let ph = (beat / sc_beats).rem_euclid(1.0) as f32;
-                    let d = if ph < sc_hold {
+                let curve = |ph: f32| {
+                    if ph < sc_hold {
                         1.0
                     } else {
                         let t = (ph - sc_hold) / sc_rel;
                         if t < 1.0 { (1.0 - t).powf(sc_curve) } else { 0.0 }
-                    };
-                    g = g.min(1.0 - sc_depth * d);
+                    }
+                };
+                if matches!(sc_mode, SidechainMode::Internal | SidechainMode::Both) {
+                    let ph = (beat / sc_beats).rem_euclid(1.0) as f32;
+                    g = g.min(1.0 - sc_depth * curve(ph));
                 }
                 if matches!(sc_mode, SidechainMode::External | SidechainMode::Both) {
                     let x = aux.map(|a| a[i].abs()).unwrap_or(0.0);
@@ -985,6 +1669,12 @@ impl Engine {
                     let d = if over > 1.0 { ((over - 1.0) / 1.5).min(1.0) } else { 0.0 };
                     g = g.min(1.0 - sc_depth * d);
                 }
+                if sc_mode == SidechainMode::Kick {
+                    let since = (beat - self.last_kick_beat) as f32 / sc_beats as f32;
+                    if (0.0..1.0).contains(&since) {
+                        g = g.min(1.0 - sc_depth * curve(since));
+                    }
+                }
                 g
             } else {
                 1.0
@@ -993,8 +1683,31 @@ impl Engine {
             l *= self.duck_smooth;
             r *= self.duck_smooth;
 
-            l *= s.master;
-            r *= s.master;
+            // ---- everything together
+            l += drums_dry[0] + rumble[0] + sub;
+            r += drums_dry[1] + rumble[1] + sub;
+            let mut mix = [l, r];
+            if ts.on && ts.target == InsertTarget::Mix {
+                mix = self.transient.process(&ts, mix, t_amt);
+            }
+            if fs.on && fs.target == InsertTarget::Mix {
+                mix = self.fold.process(&fs, mix, fold_m.0, fold_m.1);
+            }
+            if ms.on && ms.target == InsertTarget::Mix {
+                mix = self.metal.process(&ms, mix, metal_m.0, metal_m.1);
+            }
+            if mbs.on {
+                mix = self.mbdrive.process(&mbs, mix, mods.get(ModDest::MbDrive));
+            }
+            if sms.on {
+                mix = self.stereo.process(&sms, mix, beat, mods.get(ModDest::MotionPan), mods.get(ModDest::MotionRotate));
+            }
+            let mut l = mix[0] * s.master;
+            let mut r = mix[1] * s.master;
+            if safety {
+                l = soft_ceiling(l);
+                r = soft_ceiling(r);
+            }
             // Safety: never let a runaway patch blow the speakers.
             l = l.clamp(-4.0, 4.0);
             r = r.clamp(-4.0, 4.0);
@@ -1005,6 +1718,8 @@ impl Engine {
             }
             out_l[i] = l;
             out_r[i] = r;
+            self.mix_follow.process((l + r) * 0.5);
+            self.last_out = l;
 
             self.peak[0] = (self.peak[0] * 0.9997).max(l.abs());
             self.peak[1] = (self.peak[1] * 0.9997).max(r.abs());
@@ -1041,6 +1756,54 @@ impl Engine {
         sh.drive_level.store(self.drive_meter, Ordering::Relaxed);
         sh.delay_level.store(self.delay_meter, Ordering::Relaxed);
         sh.reverb_level.store(self.reverb_meter, Ordering::Relaxed);
+        sh.kick_env.store(self.kick.env_out, Ordering::Relaxed);
+        sh.kick_hits.store(self.kick.hits, Ordering::Relaxed);
+        sh.kick_freq.store(self.kick.freq_now, Ordering::Relaxed);
+        sh.rumble_level.store(self.rumble.meter, Ordering::Relaxed);
+        sh.reso_level.store(self.reso.meter, Ordering::Relaxed);
+        for li in 0..PERC_LANES {
+            sh.perc_flash[li].store(self.perc[li].flash, Ordering::Relaxed);
+        }
+        for li in 0..MOD_LANES {
+            sh.lane_step[li].store(self.mod_lanes[li].cur_idx as i32, Ordering::Relaxed);
+            sh.lane_value[li].store(self.mod_lanes[li].value, Ordering::Relaxed);
+        }
+        sh.vox_level.store(self.vocal.level_meter, Ordering::Relaxed);
+        sh.vox_vowel.store(self.vocal.vowel_now, Ordering::Relaxed);
+        sh.accent.store(self.accent_env, Ordering::Relaxed);
+        sh.generation.store(generation, Ordering::Relaxed);
+        sh.grain_level.store(self.granular.active, Ordering::Relaxed);
+        sh.freeze_level.store(self.freeze.level, Ordering::Relaxed);
+        sh.transient_gain.store(self.transient.meter, Ordering::Relaxed);
+        sh.fold_level.store(self.fold.meter, Ordering::Relaxed);
+        sh.metal_level.store(self.metal.meter, Ordering::Relaxed);
+        sh.sub_level.store(self.subharm.meter, Ordering::Relaxed);
+        for b in 0..3 {
+            sh.mb_level[b].store(self.mbdrive.meter[b], Ordering::Relaxed);
+        }
+        sh.motion_pan.store(self.stereo.pan_now, Ordering::Relaxed);
+        sh.seq_running.store(seq_running, Ordering::Relaxed);
+        for (si, v) in matrix_vals.iter().enumerate() {
+            sh.matrix_value[si].store(*v, Ordering::Relaxed);
+        }
+        let _ = synth_on;
+    }
+
+    /// Root note for vocal sequencer events: the held key if any, else the Root parameter.
+    fn vox_root(&self, vs: &VoxSnap) -> f32 {
+        if self.vocal_held_root() > 0 {
+            self.vocal_held_root() as f32
+        } else {
+            vs.root as f32
+        }
+    }
+
+    fn vocal_held_root(&self) -> u8 {
+        if self.held_notes > 0 {
+            self.last_note as u8
+        } else {
+            0
+        }
     }
 
     fn reset_filters(&mut self) {
@@ -1053,6 +1816,17 @@ impl Engine {
 
     pub fn active_voices(&self) -> usize {
         self.voices.iter().filter(|v| v.active).count()
+    }
+}
+
+/// Leaves everything below 0 dBFS alone and rounds peaks above it into a 1.25 ceiling.
+#[inline]
+fn soft_ceiling(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 1.0 {
+        x
+    } else {
+        x.signum() * (1.0 + 0.25 * fast_tanh((a - 1.0) * 4.0))
     }
 }
 

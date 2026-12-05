@@ -490,6 +490,340 @@ impl Phaser {
     }
 }
 
+// ---------------------------------------------------------------- expansion building blocks
+
+/// Integer hash (lowbias32). Used for reproducible randomness: the same seed, lane, step and
+/// generation always give the same value, so evolved patterns replay identically in the song.
+#[inline]
+pub fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+#[inline]
+pub fn hash4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    hash32(a ^ hash32(b.wrapping_add(0x9e37_79b9) ^ hash32(c.wrapping_add(0x85eb_ca6b) ^ hash32(d.wrapping_add(0xc2b2_ae35)))))
+}
+
+/// Uniform in [0, 1) from four keys.
+#[inline]
+pub fn hash_unit(a: u32, b: u32, c: u32, d: u32) -> f32 {
+    (hash4(a, b, c, d) >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// The shared nonlinear stage (kick distortion, rumble drive, multiband drive). `amt` 0..1.
+/// Output stays roughly within +-1 for inputs within +-1.
+#[inline]
+pub fn shape_sample(t: crate::xparams::ShapeType, x: f32, amt: f32) -> f32 {
+    use crate::xparams::ShapeType;
+    let g = 1.0 + amt * 18.0;
+    match t {
+        ShapeType::Tape => {
+            let y = fast_tanh(x * g);
+            y / fast_tanh(g).max(0.5)
+        }
+        ShapeType::Tube => {
+            // Asymmetric: positive half compresses earlier, adding even harmonics.
+            let y = x * g;
+            let y = if y >= 0.0 { fast_tanh(y * 1.2) } else { fast_tanh(y * 0.8) * 1.1 };
+            y * 0.95
+        }
+        ShapeType::Hard => (x * g).clamp(-1.0, 1.0) * 0.9,
+        ShapeType::Fold => {
+            let y = x * (1.0 + amt * 6.0);
+            (y * PI * 0.5).sin()
+        }
+        ShapeType::Rectify => {
+            let y = fast_tanh(x * g);
+            (y + amt * (y.abs() - y) * 0.9) * 0.9
+        }
+        ShapeType::Crush => {
+            let steps = 2f32.powf(10.0 - amt * 8.0);
+            ((x * g * 0.5).clamp(-1.0, 1.0) * steps).round() / steps
+        }
+    }
+}
+
+/// RBJ biquad, transposed direct form II.
+#[derive(Clone, Copy, Default)]
+pub struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn set(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
+        let ia = 1.0 / a0;
+        self.b0 = b0 * ia;
+        self.b1 = b1 * ia;
+        self.b2 = b2 * ia;
+        self.a1 = a1 * ia;
+        self.a2 = a2 * ia;
+    }
+    fn w(fc: f32, sr: f32) -> (f32, f32) {
+        let w = TAU * (fc / sr).clamp(1e-5, 0.49);
+        (w.cos(), w.sin())
+    }
+    pub fn set_lp(&mut self, fc: f32, q: f32, sr: f32) {
+        let (c, s) = Self::w(fc, sr);
+        let al = s / (2.0 * q.max(0.05));
+        self.set((1.0 - c) * 0.5, 1.0 - c, (1.0 - c) * 0.5, 1.0 + al, -2.0 * c, 1.0 - al);
+    }
+    pub fn set_hp(&mut self, fc: f32, q: f32, sr: f32) {
+        let (c, s) = Self::w(fc, sr);
+        let al = s / (2.0 * q.max(0.05));
+        self.set((1.0 + c) * 0.5, -(1.0 + c), (1.0 + c) * 0.5, 1.0 + al, -2.0 * c, 1.0 - al);
+    }
+    /// Band-pass with 0 dB peak gain.
+    pub fn set_bp(&mut self, fc: f32, q: f32, sr: f32) {
+        let (c, s) = Self::w(fc, sr);
+        let al = s / (2.0 * q.max(0.05));
+        self.set(al, 0.0, -al, 1.0 + al, -2.0 * c, 1.0 - al);
+    }
+    pub fn set_notch(&mut self, fc: f32, q: f32, sr: f32) {
+        let (c, s) = Self::w(fc, sr);
+        let al = s / (2.0 * q.max(0.05));
+        self.set(1.0, -2.0 * c, 1.0, 1.0 + al, -2.0 * c, 1.0 - al);
+    }
+    pub fn set_peak(&mut self, fc: f32, q: f32, gain_db: f32, sr: f32) {
+        let (c, s) = Self::w(fc, sr);
+        let a = 10f32.powf(gain_db / 40.0);
+        let al = s / (2.0 * q.max(0.05));
+        self.set(1.0 + al * a, -2.0 * c, 1.0 - al * a, 1.0 + al / a, -2.0 * c, 1.0 - al / a);
+    }
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// 4th-order Linkwitz-Riley split into (low, high). low + high is allpass (flat magnitude).
+#[derive(Clone, Copy, Default)]
+pub struct Crossover {
+    lp: [Biquad; 2],
+    hp: [Biquad; 2],
+    fc: f32,
+}
+
+impl Crossover {
+    pub fn set(&mut self, fc: f32, sr: f32) {
+        if (fc - self.fc).abs() < 0.01 {
+            return;
+        }
+        self.fc = fc;
+        for b in self.lp.iter_mut() {
+            b.set_lp(fc, std::f32::consts::FRAC_1_SQRT_2, sr);
+        }
+        for b in self.hp.iter_mut() {
+            b.set_hp(fc, std::f32::consts::FRAC_1_SQRT_2, sr);
+        }
+    }
+    #[inline]
+    pub fn split(&mut self, x: f32) -> (f32, f32) {
+        let l0 = self.lp[0].process(x);
+        let l = self.lp[1].process(l0);
+        let h0 = self.hp[0].process(x);
+        let h = self.hp[1].process(h0);
+        (l, h)
+    }
+}
+
+/// 2x oversampling around a nonlinearity: zero-stuffing up, 4th-order Butterworth both ways.
+#[derive(Clone, Copy)]
+pub struct Oversampler2x {
+    up: [Biquad; 2],
+    down: [Biquad; 2],
+}
+
+impl Default for Oversampler2x {
+    fn default() -> Self {
+        let mut up = [Biquad::default(); 2];
+        let mut down = [Biquad::default(); 2];
+        // Cut at 0.45 of the original Nyquist, normalised to the 2x rate.
+        for (i, q) in [0.541_196_1, 1.306_563].into_iter().enumerate() {
+            up[i].set_lp(0.2, q, 1.0);
+            down[i].set_lp(0.2, q, 1.0);
+        }
+        Self { up, down }
+    }
+}
+
+impl Oversampler2x {
+    #[inline]
+    pub fn process(&mut self, x: f32, mut f: impl FnMut(f32) -> f32) -> f32 {
+        let a0 = self.up[0].process(x * 2.0);
+        let a = self.up[1].process(a0);
+        let b0 = self.up[0].process(0.0);
+        let b = self.up[1].process(b0);
+        let ya = f(a);
+        let yb = f(b);
+        let d0 = self.down[0].process(ya);
+        self.down[1].process(d0);
+        let d1 = self.down[0].process(yb);
+        self.down[1].process(d1)
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Pair of allpass chains whose outputs are ~90 degrees apart over 20 Hz..20 kHz
+/// (Olli Niemitalo's coefficients). Used by the frequency shifter.
+#[derive(Clone, Copy, Default)]
+pub struct Hilbert {
+    a: [[f32; 4]; 4],
+    b: [[f32; 4]; 4],
+    b_delay: f32,
+}
+
+const HILBERT_A: [f32; 4] = [0.692_387_8, 0.936_065_4, 0.988_229_5, 0.998_748_8];
+const HILBERT_B: [f32; 4] = [0.402_192_1, 0.856_171_1, 0.972_290_9, 0.995_288_5];
+
+impl Hilbert {
+    #[inline]
+    fn chain(state: &mut [[f32; 4]; 4], coefs: &[f32; 4], mut x: f32) -> f32 {
+        for (st, &c) in state.iter_mut().zip(coefs) {
+            let a = c * c;
+            // st = [x1, x2, y1, y2]
+            let y = a * (x + st[3]) - st[1];
+            st[1] = st[0];
+            st[0] = x;
+            st[3] = st[2];
+            st[2] = y;
+            x = y;
+        }
+        x
+    }
+    /// Returns (in-phase, quadrature).
+    #[inline]
+    pub fn process(&mut self, x: f32) -> (f32, f32) {
+        let i = Self::chain(&mut self.a, &HILBERT_A, x);
+        let q = Self::chain(&mut self.b, &HILBERT_B, x);
+        // The first chain is delayed by one sample to line the pair up at 90 degrees.
+        let i_out = self.b_delay;
+        self.b_delay = i;
+        (i_out, q)
+    }
+}
+
+/// In-place iterative radix-2 complex FFT with precomputed tables. Allocates only in `new`.
+pub struct Fft {
+    n: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    rev: Vec<usize>,
+}
+
+impl Fft {
+    pub fn new(n: usize) -> Self {
+        assert!(n.is_power_of_two());
+        let bits = n.trailing_zeros();
+        let rev = (0..n).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect();
+        let cos = (0..n / 2).map(|i| (TAU * i as f32 / n as f32).cos()).collect();
+        let sin = (0..n / 2).map(|i| (TAU * i as f32 / n as f32).sin()).collect();
+        Self { n, cos, sin, rev }
+    }
+    /// Forward transform when `inverse` is false (unnormalised both ways).
+    pub fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
+        let n = self.n;
+        for i in 0..n {
+            let j = self.rev[i];
+            if j > i {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let sign = if inverse { 1.0 } else { -1.0 };
+        let mut len = 2;
+        while len <= n {
+            let half = len / 2;
+            let step = n / len;
+            for start in (0..n).step_by(len) {
+                for k in 0..half {
+                    let wr = self.cos[k * step];
+                    let wi = sign * self.sin[k * step];
+                    let a = start + k;
+                    let b = a + half;
+                    let xr = re[b] * wr - im[b] * wi;
+                    let xi = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - xr;
+                    im[b] = im[a] - xi;
+                    re[a] += xr;
+                    im[a] += xi;
+                }
+            }
+            len <<= 1;
+        }
+    }
+}
+
+/// Peak-ish envelope follower with separate attack / release.
+#[derive(Clone, Copy, Default)]
+pub struct Follower {
+    pub env: f32,
+    att: f32,
+    rel: f32,
+}
+
+impl Follower {
+    pub fn set(&mut self, attack_ms: f32, release_ms: f32, sr: f32) {
+        self.att = smooth_coef(attack_ms, sr);
+        self.rel = smooth_coef(release_ms, sr);
+    }
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let a = x.abs();
+        let c = if a > self.env { self.att } else { self.rel };
+        self.env += (a - self.env) * c;
+        self.env
+    }
+}
+
+/// DC blocker.
+#[derive(Clone, Copy, Default)]
+pub struct DcBlock {
+    x1: f32,
+    y1: f32,
+}
+
+impl DcBlock {
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = x - self.x1 + 0.995 * self.y1;
+        self.x1 = x;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Equal-power pan gains for `pan` in -1..1.
+#[inline]
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+    (a.cos() * std::f32::consts::SQRT_2, a.sin() * std::f32::consts::SQRT_2)
+}
+
+#[inline]
+pub fn semis_to_ratio(st: f32) -> f32 {
+    (st * (std::f32::consts::LN_2 / 12.0)).exp()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +870,73 @@ mod tests {
             peak = peak.max(y.abs());
         }
         assert!(peak < 10.0, "peak {peak}");
+    }
+
+    #[test]
+    fn hilbert_outputs_are_in_quadrature() {
+        let sr = 48_000.0;
+        for f in [100.0f32, 1000.0, 8000.0] {
+            let mut h = Hilbert::default();
+            let mut lo = f32::MAX;
+            let mut hi = 0.0f32;
+            for n in 0..48_000 {
+                let x = (TAU * f * n as f32 / sr).sin();
+                let (i, q) = h.process(x);
+                if n > 4800 {
+                    let m = (i * i + q * q).sqrt();
+                    lo = lo.min(m);
+                    hi = hi.max(m);
+                }
+            }
+            assert!(hi - lo < 0.06, "{f} Hz: magnitude ripple {lo}..{hi}");
+        }
+    }
+
+    #[test]
+    fn fft_round_trips() {
+        let fft = Fft::new(256);
+        let mut re: Vec<f32> = (0..256).map(|i| ((i * 7) % 13) as f32 - 6.0).collect();
+        let orig = re.clone();
+        let mut im = vec![0.0; 256];
+        fft.run(&mut re, &mut im, false);
+        fft.run(&mut re, &mut im, true);
+        for (a, b) in re.iter().zip(&orig) {
+            assert!((a / 256.0 - b).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn crossover_sums_flat() {
+        let sr = 48_000.0;
+        let mut x = Crossover::default();
+        x.set(500.0, sr);
+        // Energy of low+high should equal the input's for a sine anywhere in the band.
+        for f in [80.0f32, 500.0, 3000.0] {
+            let mut x = x;
+            let (mut ein, mut eout) = (0.0f32, 0.0f32);
+            for n in 0..48_000 {
+                let s = (TAU * f * n as f32 / sr).sin();
+                let (l, h) = x.split(s);
+                if n > 4800 {
+                    ein += s * s;
+                    eout += (l + h) * (l + h);
+                }
+            }
+            assert!((eout / ein - 1.0).abs() < 0.02, "{f}: {}", eout / ein);
+        }
+    }
+
+    #[test]
+    fn oversampler_passes_low_frequencies() {
+        let mut o = Oversampler2x::default();
+        let sr = 48_000.0;
+        let mut peak = 0.0f32;
+        for n in 0..9600 {
+            let y = o.process((TAU * 1000.0 * n as f32 / sr).sin(), |v| v);
+            if n > 960 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!((peak - 1.0).abs() < 0.05, "peak {peak}");
     }
 }

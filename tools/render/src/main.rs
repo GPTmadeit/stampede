@@ -21,6 +21,7 @@ use clap_sys::version::CLAP_VERSION;
 use serde_json::Value;
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
+use stampede::patterns::{Lane, Patterns};
 
 const SR: f64 = 48_000.0;
 const BLOCK: usize = 256;
@@ -217,6 +218,14 @@ impl Plugin {
     }
 }
 
+/// Applies `values` (id -> plain value) and step data on top of the default state.
+fn patched_with(default: &Value, values: &[(String, f32)], patterns: Option<&Patterns>) -> Value {
+    let mut st = patched(default, values);
+    let pats = patterns.copied().unwrap_or_default();
+    st["fields"]["patterns"] = Value::String(serde_json::to_string(&pats).unwrap());
+    st
+}
+
 /// Applies `values` (id -> plain value) on top of the default state.
 fn patched(default: &Value, values: &[(String, f32)]) -> Value {
     let mut st = default.clone();
@@ -295,10 +304,15 @@ fn main() {
             (36, 4.0, 4.0, 0.9),
         ];
         println!("{:<26} {:>8} {:>8}", "preset", "peak", "rms");
+        let mut worst_rt = 0.0f64;
         for preset in stampede::presets::factory() {
-            let st = patched(&default, &preset.values);
+            let st = patched_with(&default, &preset.values, preset.patterns.as_ref());
             pl.load_state(&st);
+            let t0 = std::time::Instant::now();
             let (l, r) = pl.render(140.0, 10.0, &phrase);
+            let secs = t0.elapsed().as_secs_f64();
+            let audio_secs = l.len() as f64 / SR;
+            worst_rt = worst_rt.max(secs / audio_secs);
             let (pk, rms) = stats(&l);
             let (pkr, _) = stats(&r);
             let finite = l.iter().chain(&r).all(|v| v.is_finite());
@@ -309,6 +323,79 @@ fn main() {
             if !ok {
                 failures.push(format!("{}: finite={finite} peak={pk} rms={rms}", preset.name));
             }
+        }
+
+        println!("slowest preset renders at {:.1}% of real time (one core, release build)", worst_rt * 100.0);
+        if worst_rt > 1.0 {
+            failures.push(format!("a preset renders slower than real time ({:.0}%)", worst_rt * 100.0));
+        }
+
+        // ---- internal kick: four on the floor at 128 BPM, with no MIDI at all
+        pl.load_state(&patched(&default, &[("mx_synon".into(), 0.0), ("k_on".into(), 1.0), ("k_trig".into(), 1.0)]));
+        let (l, _) = pl.render(128.0, 8.0, &[]);
+        let expected = (60.0 / 128.0 * SR) as usize;
+        let got = envelope_period(&l[(SR as usize / 4)..], expected / 2, expected * 3 / 2);
+        let err = (got as f64 - expected as f64).abs() / expected as f64;
+        let (pk, _) = stats(&l);
+        println!("internal kick at 128 BPM: period {got}, expected {expected} ({:.2}% off), peak {pk:.2}", err * 100.0);
+        if err > 0.02 || pk < 0.2 {
+            failures.push("internal kick not on the quarter notes".into());
+        }
+
+        // ---- percussion lane timing: hits every 4th sixteenth = once per beat
+        let mut pats = Patterns::default();
+        pats.perc[0] = Lane::from_str("x...x...x...x...", 0.9);
+        let vals: Vec<(String, f32)> = vec![
+            ("mx_synon".into(), 0.0),
+            ("pc_on".into(), 1.0),
+            ("pc_swing".into(), 0.0),
+            ("pc_hum".into(), 0.0),
+            ("pc_var".into(), 0.0),
+            ("pon_2".into(), 0.0),
+            ("pon_3".into(), 0.0),
+            ("pon_4".into(), 0.0),
+        ];
+        pl.load_state(&patched_with(&default, &vals, Some(&pats)));
+        let (l, _) = pl.render(120.0, 8.0, &[]);
+        let expected = (60.0 / 120.0 * SR) as usize;
+        let got = envelope_period(&l[(SR as usize / 4)..], expected / 2, expected * 3 / 2);
+        let err = (got as f64 - expected as f64).abs() / expected as f64;
+        println!("perc lane at 120 BPM: period {got}, expected {expected} ({:.2}% off)", err * 100.0);
+        if err > 0.02 {
+            failures.push("percussion lane timing wrong".into());
+        }
+
+        // ---- everything on at once: stable and finite
+        let mut all: Vec<(String, f32)> = [
+            "k_on", "rb_on", "rs_on", "tr_on", "sh_on", "wf_on", "mt_on", "pc_on", "lon_1", "lon_2", "lon_3", "lon_4",
+            "ev_on", "ac_on", "vx_on", "vs_on", "rt_on", "gr_on", "sf_on", "mb_on", "sm_on", "mron_1", "drvon", "dlyon", "rvbon",
+            "phson", "gon", "scon",
+        ]
+        .iter()
+        .map(|id| (id.to_string(), 1.0))
+        .collect();
+        all.extend([("vx_trig".to_string(), 2.0), ("k_trig".to_string(), 2.0), ("msrc_1".to_string(), 1.0), ("mdest_1".to_string(), 2.0)]);
+        pl.load_state(&patched_with(&default, &all, None));
+        let t0 = std::time::Instant::now();
+        let (l, r) = pl.render(140.0, 16.0, &phrase);
+        let rt = t0.elapsed().as_secs_f64() / (l.len() as f64 / SR);
+        let (pk, rms) = stats(&l);
+        let finite = l.iter().chain(&r).all(|v| v.is_finite());
+        write_wav(&out_dir.join("_everything_on.wav"), &l, &r);
+        println!("everything on: peak {pk:.3}, rms {rms:.4}, {:.1}% of real time", rt * 100.0);
+        if !finite || pk > 2.0 || rms < 1e-3 {
+            failures.push(format!("everything-on patch unstable: finite={finite} peak={pk} rms={rms}"));
+        }
+
+        // ---- step data survives a save / load round trip
+        let preset = stampede::presets::factory().into_iter().find(|p| p.patterns.is_some()).expect("a preset with patterns");
+        pl.load_state(&patched_with(&default, &preset.values, preset.patterns.as_ref()));
+        let back = pl.save();
+        let saved: Patterns = serde_json::from_str(back["fields"]["patterns"].as_str().unwrap()).unwrap();
+        if Some(saved) != preset.patterns {
+            failures.push("step data did not round-trip".into());
+        } else {
+            println!("step data round-trip ok ({})", preset.name);
         }
 
         // ---- tempo lock: the default gate pattern opens every other 1/16 step = period of 1/8 note.

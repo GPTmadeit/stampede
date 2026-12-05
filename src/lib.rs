@@ -3,11 +3,16 @@ use std::sync::Arc;
 
 pub mod dsp;
 pub mod editor;
+pub mod engines;
+pub mod modbus;
 pub mod params;
+pub mod patterns;
 pub mod presets;
+pub mod seq;
 pub mod shared;
 pub mod synth;
 pub mod update;
+pub mod xparams;
 
 use params::StampedeParams;
 use shared::Shared;

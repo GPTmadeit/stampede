@@ -189,6 +189,8 @@ pub enum SidechainMode {
     #[name = "External input"]
     External,
     Both,
+    #[name = "Internal kick"]
+    Kick,
 }
 
 #[derive(Enum, PartialEq, Eq, Clone, Copy, Debug)]
@@ -203,21 +205,21 @@ pub enum DriveType {
     Clip808,
 }
 
-fn percent(name: &str, default: f32) -> FloatParam {
+pub(crate) fn percent(name: &str, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
         .with_unit("%")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
         .with_string_to_value(formatters::s2v_f32_percentage())
 }
 
-fn bipolar(name: &str, default: f32) -> FloatParam {
+pub(crate) fn bipolar(name: &str, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min: -1.0, max: 1.0 })
         .with_unit("%")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
         .with_string_to_value(formatters::s2v_f32_percentage())
 }
 
-fn time_ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+pub(crate) fn time_ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
     FloatParam::new(
         name,
         default,
@@ -246,7 +248,7 @@ fn time_ms(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
     }))
 }
 
-fn level(name: &str, default: f32) -> FloatParam {
+pub(crate) fn level(name: &str, default: f32) -> FloatParam {
     percent(name, default)
 }
 
@@ -434,6 +436,12 @@ pub struct StampedeParams {
     /// Name of the preset last loaded from the browser, shown in the header.
     #[persist = "preset-name"]
     pub preset_name: parking_lot::RwLock<String>,
+    /// Step data of the sequencers and motion recordings (see `patterns.rs`).
+    #[persist = "patterns"]
+    pub patterns: parking_lot::RwLock<crate::patterns::Patterns>,
+    /// Editor-only extras: evolution undo copy, pattern memories, morph A/B.
+    #[persist = "gui-store"]
+    pub gui_store: parking_lot::RwLock<crate::patterns::GuiStore>,
 
     // ---- global ----
     #[id = "master"]
@@ -613,6 +621,10 @@ pub struct StampedeParams {
     pub reverb_lowcut: FloatParam,
     #[id = "width"]
     pub width: FloatParam,
+
+    // ---- expansion engines (kick, rumble, resonator, percussion, vocal, lanes, matrix, fx)
+    #[nested]
+    pub x: crate::xparams::XParams,
 }
 
 impl Default for StampedeParams {
@@ -620,6 +632,8 @@ impl Default for StampedeParams {
         Self {
             editor_state: EguiState::from_size(crate::editor::WIDTH, crate::editor::HEIGHT),
             preset_name: parking_lot::RwLock::new("Init".to_string()),
+            patterns: parking_lot::RwLock::new(crate::patterns::Patterns::default()),
+            gui_store: parking_lot::RwLock::new(crate::patterns::GuiStore::default()),
 
             master: FloatParam::new(
                 "Master",
@@ -759,6 +773,7 @@ impl Default for StampedeParams {
                 .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
+            x: crate::xparams::XParams::default(),
         }
     }
 }
