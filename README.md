@@ -167,8 +167,10 @@ CLAP) once before scanning.
   accent, Ctrl/Alt-click to lock it (Random mode and evolution leave locked steps alone). Pick a
   property tab under the grid (velocity, chance, ratchet, timing, gate, vowel...) and draw across
   the bars. The sequencers and the internal kick run while FL Studio plays, or while you hold a key.
-- **Samples on a lane**: select the lane (click its dot), press *Load...* in the SAMPLE panel and
-  pick a file. *<* and *>* step through the other files in that folder, *Play* or a click on the
+- **Samples on a lane**: drag a file from FL Studio's browser (or Explorer / Finder) onto a lane
+  row, or onto the SAMPLE panel for the selected lane. Drag several files, or a whole folder, and
+  they fill that lane and the ones below it. Or select the lane (click its dot), press *Load...*
+  in the SAMPLE panel and pick a file. *<* and *>* step through the other files in that folder, *Play* or a click on the
   waveform plays the lane once, dragging on the waveform moves the start point. Mix at 100% plays
   only the sample, 50% layers it with the instrument, 0% switches it off. A square dot marks
   lanes that play a sample. The project and your saved presets store the file's location, not the
@@ -202,4 +204,6 @@ cargo run --release --features standalone -- --backend dummy   # UI without a DA
 ## Credits
 
 Built with [nih-plug](https://github.com/robbert-vdh/nih-plug) and [egui](https://github.com/emilk/egui).
+`vendor/egui-baseview` is [egui-baseview](https://github.com/BillyDM/egui-baseview) (MIT) with file
+drag and drop added.
 Licensed under the GPL-3.0-or-later (required by the VST3 bindings).

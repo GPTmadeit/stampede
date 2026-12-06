@@ -119,6 +119,9 @@ pub(super) struct XState {
     pub pad: [f32; MOTION_SLOTS],
     pub pad_touch: [bool; MOTION_SLOTS],
     pub last_rec_idx: [Option<usize>; MOTION_SLOTS],
+    /// Drop targets drawn this frame: the perc lane rows and the sample panel.
+    pub lane_rects: [Option<Rect>; PERC_LANES],
+    pub sample_rect: Option<Rect>,
 }
 
 impl Default for XState {
@@ -144,6 +147,8 @@ impl Default for XState {
             pad: [0.0; MOTION_SLOTS],
             pad_touch: [false; MOTION_SLOTS],
             last_rec_idx: [None; MOTION_SLOTS],
+            lane_rects: [None; PERC_LANES],
+            sample_rect: None,
         }
     }
 }
@@ -807,7 +812,7 @@ pub(super) fn perc_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
             let cur = sh.perc_step[li].load(Ordering::Relaxed);
             let flash = sh.perc_flash[li].load(Ordering::Relaxed);
             let sel = st.x.perc_lane == li;
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let lc = if sel { c } else { c.gamma_multiply(0.6) };
                 power(ui, s, &lp.on, lc);
@@ -856,6 +861,7 @@ pub(super) fn perc_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
                 mini(ui, s, &lp.level, "Lvl", 50.0, lc);
                 mini(ui, s, &lp.pan, "Pan", 52.0, lc);
             });
+            st.x.lane_rects[li] = Some(row.response.rect);
         }
         ui.horizontal(|ui| {
             small(ui, "Polyrhythm:");
@@ -2254,6 +2260,7 @@ fn sample_panel(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState, li: usize) {
     let lp = &p.x.perc_lanes[li];
     let c = AMBER;
     let (path, status, data) = sh.samples.info(li);
+    st.x.sample_rect = Some(Rect::from_min_size(ui.cursor().min, vec2(300.0, 200.0)));
     panel(ui, s, &format!("SAMPLE · LANE {}", li + 1), None, c, vec2(300.0, 200.0), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -2334,7 +2341,7 @@ fn sample_panel(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState, li: usize) {
             }
             wresp.on_hover_text("Click: play. Drag: set the start point.");
         } else {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Load a sample to layer or replace the instrument", egui::FontId::proportional(11.0), DIM);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop a sample here, or click to load one", egui::FontId::proportional(11.0), DIM);
             if wresp.clicked() {
                 pick_sample(p.clone(), sh.clone(), li);
             }
@@ -2346,6 +2353,171 @@ fn sample_panel(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState, li: usize) {
             mini(ui, s, &lp.sample_start, "Start", 96.0, c);
             pill(ui, s, &lp.sample_reverse, "REV", c);
         });
-        small(ui, "Tune, Dec and Tone on the lane shape the sample too.");
+        small(ui, "Or drag files here or onto a lane, from FL's browser too.");
     });
+}
+
+// ---------------------------------------------------------------- drag and drop
+
+/// Called before the page is drawn: dragging files over the window opens the PERC page.
+pub(super) fn drag_switch(ctx: &egui::Context, st: &mut EditorState) {
+    if ctx.input(|i| !i.raw.hovered_files.is_empty()) && (st.page != Page::Perc || st.browser_open) {
+        st.page = Page::Perc;
+        st.browser_open = false;
+    }
+    st.x.lane_rects = [None; PERC_LANES];
+    st.x.sample_rect = None;
+}
+
+/// Audio files from a drop, with dropped folders expanded to the audio files inside them.
+fn dropped_audio(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let mut inner: Vec<_> = std::fs::read_dir(p)
+                .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.is_file() && crate::samples::is_audio(f)).collect())
+                .unwrap_or_default();
+            inner.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+            out.extend(inner);
+        } else if crate::samples::is_audio(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// Which lane a drop at `pos` goes to: the lane row under it, or the selected lane for the panel.
+fn drop_lane(st: &EditorState, pos: Option<Pos2>) -> Option<(usize, Rect)> {
+    let pos = pos?;
+    for (li, r) in st.x.lane_rects.iter().enumerate() {
+        if let Some(r) = r {
+            if r.expand2(vec2(0.0, 2.5)).contains(pos) {
+                return Some((li, *r));
+            }
+        }
+    }
+    st.x.sample_rect.filter(|r| r.contains(pos)).map(|r| (st.x.perc_lane, r))
+}
+
+/// Called after the page is drawn: highlights the drop target and loads dropped files. Several
+/// files (or a folder) fill the target lane and the ones after it.
+pub(super) fn handle_drops(ctx: &egui::Context, s: &ParamSetter, st: &mut EditorState) {
+    #[allow(unused_mut)]
+    let (mut hovered, mut dropped, mut pos) = ctx.input(|i| {
+        let h: Vec<_> = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect();
+        let d: Vec<_> = i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect();
+        (h, d, i.pointer.latest_pos())
+    });
+    // Dev builds: STAMPEDE_DRAG / STAMPEDE_DROP="x,y:file|file" fake a drag hovering at x,y / a
+    // drop there on frame 10 (baseview has no drag and drop on Linux to test with).
+    #[cfg(feature = "standalone")]
+    {
+        let parse = |v: String| -> Option<(Pos2, Vec<std::path::PathBuf>)> {
+            let (xy, files) = v.split_once(':')?;
+            let (x, y) = xy.split_once(',')?;
+            Some((pos2(x.parse().ok()?, y.parse().ok()?), files.split('|').map(Into::into).collect()))
+        };
+        if let Some((p, f)) = std::env::var("STAMPEDE_DRAG").ok().and_then(parse) {
+            hovered = f;
+            pos = Some(p);
+        }
+        if ctx.cumulative_pass_nr() == 10 {
+            if let Some((p, f)) = std::env::var("STAMPEDE_DROP").ok().and_then(parse) {
+                dropped = f;
+                pos = Some(p);
+            }
+        }
+    }
+    if !hovered.is_empty() {
+        let n = dropped_audio(&hovered).len().max(1);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+        let screen = ctx.screen_rect();
+        let (msg, col) = match drop_lane(st, pos) {
+            Some((li, r)) => {
+                let last = (li + n).min(PERC_LANES);
+                for lr in st.x.lane_rects.iter().take(last).skip(li).flatten() {
+                    painter.rect_filled(*lr, 4, AMBER.gamma_multiply(0.12));
+                }
+                painter.rect_stroke(r, 6, stroke(2.0, AMBER), StrokeKind::Outside);
+                let m = if last - li > 1 { format!("Drop to load lanes {}-{}", li + 1, last) } else { format!("Drop to load lane {}", li + 1) };
+                (m, AMBER)
+            }
+            None => ("Drop on a percussion lane or the SAMPLE panel".to_string(), DIM),
+        };
+        let at = pos.map_or(screen.center(), |p| p + vec2(14.0, 18.0));
+        let galley = painter.layout_no_wrap(msg, egui::FontId::proportional(12.0), col);
+        let bg = Rect::from_min_size(at, galley.size()).expand(5.0);
+        painter.rect_filled(bg, 4, PANEL_HI);
+        painter.galley(at, galley, col);
+        ctx.request_repaint();
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    let files = dropped_audio(&dropped);
+    let Some((li, _)) = drop_lane(st, pos) else {
+        if !files.is_empty() {
+            st.toast(ctx, "Drop samples on a percussion lane or the SAMPLE panel");
+        }
+        return;
+    };
+    if files.is_empty() {
+        st.toast(ctx, "Not an audio file Stampede can load (WAV, AIFF, FLAC, MP3, Ogg)");
+        return;
+    }
+    let p = st.params.clone();
+    let sh = st.shared.clone();
+    let mut lanes = 0;
+    for (k, f) in files.iter().take(PERC_LANES - li).enumerate() {
+        let lane = li + k;
+        set_lane_sample(&p, &sh, lane, Some(f.to_string_lossy().into_owned()));
+        let lp = &p.x.perc_lanes[lane];
+        if !lp.on.value() {
+            s.begin_set_parameter(&lp.on);
+            s.set_parameter(&lp.on, true);
+            s.end_set_parameter(&lp.on);
+        }
+        if lp.sample_mix.value() <= 0.0 {
+            s.begin_set_parameter(&lp.sample_mix);
+            s.set_parameter(&lp.sample_mix, 1.0);
+            s.end_set_parameter(&lp.sample_mix);
+        }
+        lanes += 1;
+    }
+    st.x.perc_lane = li;
+    let mut msg = if lanes == 1 {
+        let name = files[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        format!("{name} on lane {}", li + 1)
+    } else {
+        format!("{lanes} samples on lanes {}-{}", li + 1, li + lanes)
+    };
+    if files.len() > lanes {
+        msg.push_str(&format!(" ({} more did not fit)", files.len() - lanes));
+    }
+    if !p.x.perc.on.value() {
+        msg.push_str(". Percussion is switched off: turn it on to hear the pattern");
+    }
+    st.toast(ctx, msg);
+    // Hear the first one once it has loaded (the load runs in the background).
+    PENDING_AUDITION.store(li as i32, Ordering::Relaxed);
+}
+
+/// Lane to audition as soon as its dropped sample finishes loading (-1 = none).
+static PENDING_AUDITION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Plays a freshly dropped sample once it is decoded. Called every frame.
+pub(super) fn pending_audition(st: &EditorState) {
+    let li = PENDING_AUDITION.load(Ordering::Relaxed);
+    if li < 0 {
+        return;
+    }
+    let li = li as usize;
+    match st.shared.samples.info(li).1 {
+        crate::samples::SlotStatus::Loading => {}
+        crate::samples::SlotStatus::Ready => {
+            st.shared.samples.audition[li].fetch_add(1, Ordering::Relaxed);
+            PENDING_AUDITION.store(-1, Ordering::Relaxed);
+        }
+        _ => PENDING_AUDITION.store(-1, Ordering::Relaxed),
+    }
 }

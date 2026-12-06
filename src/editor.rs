@@ -333,6 +333,7 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
                     state.load(setter, i);
                 }
             }
+            xpages::drag_switch(ctx, state);
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(10)))
                 .show(ctx, |ui| {
@@ -363,6 +364,8 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
                     ui.add_space(6.0);
                     footer(ui, setter, state);
                 });
+            xpages::handle_drops(ctx, setter, state);
+            xpages::pending_audition(state);
             if state.settings_open {
                 settings_window(ctx, state);
             }
