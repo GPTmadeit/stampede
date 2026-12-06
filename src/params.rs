@@ -442,6 +442,9 @@ pub struct StampedeParams {
     /// Editor-only extras: evolution undo copy, pattern memories, morph A/B.
     #[persist = "gui-store"]
     pub gui_store: parking_lot::RwLock<crate::patterns::GuiStore>,
+    /// File path of each percussion lane's sample.
+    #[persist = "perc-samples"]
+    pub perc_samples: parking_lot::RwLock<crate::samples::SampleSlots>,
 
     // ---- global ----
     #[id = "master"]
@@ -634,6 +637,7 @@ impl Default for StampedeParams {
             preset_name: parking_lot::RwLock::new("Init".to_string()),
             patterns: parking_lot::RwLock::new(crate::patterns::Patterns::default()),
             gui_store: parking_lot::RwLock::new(crate::patterns::GuiStore::default()),
+            perc_samples: parking_lot::RwLock::new(crate::samples::SampleSlots::default()),
 
             master: FloatParam::new(
                 "Master",

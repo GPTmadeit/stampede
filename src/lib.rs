@@ -8,6 +8,7 @@ pub mod modbus;
 pub mod params;
 pub mod patterns;
 pub mod presets;
+pub mod samples;
 pub mod seq;
 pub mod shared;
 pub mod synth;
@@ -90,6 +91,8 @@ impl Plugin for Stampede {
         self.shared
             .sample_rate
             .store(config.sample_rate, std::sync::atomic::Ordering::Relaxed);
+        // Decode the samples the (possibly just restored) state names. Unchanged lanes are kept.
+        self.shared.samples.sync(&self.params.perc_samples.read());
         self.engine = Some(Engine::new(self.params.clone(), self.shared.clone(), config.sample_rate));
         self.aux_mono = vec![0.0; config.max_buffer_size as usize];
         update::cleanup_old_binaries();

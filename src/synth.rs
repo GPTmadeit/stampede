@@ -11,6 +11,7 @@ use crate::engines::texture::{FreezeSnap, GrainSnap, Granular, SpectralFreeze};
 use crate::engines::vocal::{Vocal, VoxMods, VoxSnap};
 use crate::modbus::{lfo_dest, ModBus, Sources};
 use crate::params::*;
+use crate::samples::SampleData;
 use crate::patterns::{EvolveSnap, LaneId, LaneShape, Patterns, Step};
 use crate::seq::{Hit, ModLane, TrigLane, TrigSettings};
 use crate::shared::{Shared, SCOPE_LEN};
@@ -206,6 +207,10 @@ pub struct Engine {
     reso: Resonator,
     perc: [PercVoice; PERC_LANES],
     perc_rng: Rng,
+    /// The lanes' loaded samples, refreshed from `shared.samples` (see `samples.rs`).
+    perc_samples: [Option<Arc<SampleData>>; PERC_LANES],
+    sample_rev: u32,
+    audition_seen: [u32; PERC_LANES],
     vocal: Vocal,
     transient: Transient,
     fold: Fold,
@@ -270,7 +275,14 @@ impl Engine {
         let dl = (MAX_DELAY_SECONDS * sr) as usize + 8;
         let patterns = Box::new(*params.patterns.read());
         let pattern_rev = shared.pattern_rev.load(Ordering::Acquire);
+        let mut perc_samples: [Option<Arc<SampleData>>; PERC_LANES] = Default::default();
+        let mut sample_rev = 0;
+        shared.samples.fetch(&mut sample_rev, &mut perc_samples);
+        let audition_seen = std::array::from_fn(|i| shared.samples.audition[i].load(Ordering::Relaxed));
         Self {
+            perc_samples,
+            sample_rev,
+            audition_seen,
             patterns,
             pattern_rev,
             params,
@@ -520,7 +532,7 @@ impl Engine {
         if x.perc.on.value() && x.perc.midi.value() && (60..60 + PERC_LANES as u8).contains(&note) {
             let lane = (note - 60) as usize;
             let s = LaneSnap::read(&x.perc_lanes[lane]);
-            self.perc[lane].trigger(&s, velocity, if velocity > 0.8 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, sr);
+            self.perc[lane].trigger(&s, self.perc_samples[lane].as_deref(), velocity, if velocity > 0.8 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, sr);
             self.perc_hit_env = 1.0;
             return true;
         }
@@ -744,6 +756,7 @@ impl Engine {
         let p = self.params.clone();
         let x = &p.x;
         self.refresh_patterns();
+        self.shared.samples.fetch(&mut self.sample_rev, &mut self.perc_samples);
 
         // Envelope settings are block-rate.
         let ae = (p.amp_env.attack.value(), p.amp_env.decay.value(), p.amp_env.sustain.value(), p.amp_env.release.value());
@@ -851,6 +864,14 @@ impl Engine {
         let perc_lvl = x.perc.level.value();
         let perc_acc = x.perc.accent.value();
         let lane_snap: [LaneSnap; PERC_LANES] = std::array::from_fn(|i| LaneSnap::read(&x.perc_lanes[i]));
+        // Audition from the editor's sample panel: plays the lane once, even with percussion off.
+        for li in 0..PERC_LANES {
+            let a = self.shared.samples.audition[li].load(Ordering::Relaxed);
+            if a != self.audition_seen[li] {
+                self.audition_seen[li] = a;
+                self.perc[li].trigger(&lane_snap[li], self.perc_samples[li].as_deref(), 0.85, 0.0, 0.0, 0.0, 0.0, sr);
+            }
+        }
         let vs = VoxSnap::read(&x.vox, &x.vox_layers, &x.ritual, sr);
         let ts = TransientSnap::read(&x.transient, sr);
         let fs = FoldSnap::read(&x.fold, sr);
@@ -1068,6 +1089,7 @@ impl Engine {
                             let vel = (h.vel * (1.0 + acc_boost + mods.get(ModDest::PercLevel))).clamp(0.0, 2.0);
                             self.perc[li].trigger(
                                 &lane_snap[li],
+                                self.perc_samples[li].as_deref(),
                                 vel,
                                 a,
                                 mods.get(ModDest::PercTune) * 12.0,
@@ -1417,15 +1439,21 @@ impl Engine {
             }
             let mut perc_l = 0.0f32;
             let mut perc_r = 0.0f32;
-            if perc_on {
-                for li in 0..PERC_LANES {
-                    if !self.perc[li].active() && self.perc[li].flash <= 0.0 {
-                        continue;
-                    }
-                    let y = self.perc[li].process(&mut self.perc_rng) * lane_snap[li].level * perc_lvl;
-                    let (pl, pr) = pan_gains(lane_snap[li].pan);
-                    perc_l += y * pl;
-                    perc_r += y * pr;
+            // Voices only start while percussion is on (or from an audition), so no `perc_on`
+            // check here: an audition with percussion switched off still plays out.
+            for li in 0..PERC_LANES {
+                if !self.perc[li].active() && self.perc[li].flash <= 0.0 {
+                    continue;
+                }
+                let (y, smp) = self.perc[li].process(&mut self.perc_rng, self.perc_samples[li].as_deref());
+                let y = y * lane_snap[li].level * perc_lvl;
+                let (pl, pr) = pan_gains(lane_snap[li].pan);
+                perc_l += y * pl;
+                perc_r += y * pr;
+                if smp != [0.0; 2] {
+                    let g = lane_snap[li].level * perc_lvl;
+                    perc_l += smp[0] * g * pl;
+                    perc_r += smp[1] * g * pr;
                 }
             }
             let mut reso_l = 0.0f32;
@@ -1763,6 +1791,8 @@ impl Engine {
         sh.reso_level.store(self.reso.meter, Ordering::Relaxed);
         for li in 0..PERC_LANES {
             sh.perc_flash[li].store(self.perc[li].flash, Ordering::Relaxed);
+            let pos = self.perc_samples[li].as_ref().and_then(|d| self.perc[li].sample_pos(d.len()));
+            sh.perc_sample_pos[li].store(pos.unwrap_or(-1.0), Ordering::Relaxed);
         }
         for li in 0..MOD_LANES {
             sh.lane_step[li].store(self.mod_lanes[li].cur_idx as i32, Ordering::Relaxed);

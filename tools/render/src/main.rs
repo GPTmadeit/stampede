@@ -365,6 +365,42 @@ fn main() {
             failures.push("percussion lane timing wrong".into());
         }
 
+        // ---- percussion samples: a lane plays a file named in the saved state
+        let smp_path = std::fs::canonicalize(&out_dir).unwrap().join("_test_sample.wav");
+        let burst: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.0916).sin() * (-(i as f32) / 1200.0).exp() * 0.9).collect();
+        write_wav(&smp_path, &burst, &vec![0.0; burst.len()]); // left only, so the sample is easy to tell from the mono synth
+        let with_sample = |path: &str| {
+            let mut st = patched_with(&default, &vals, Some(&pats));
+            let slots = serde_json::json!({ "lanes": [path, null, null, null, null, null] });
+            st["fields"]["perc-samples"] = Value::String(slots.to_string());
+            st
+        };
+        pl.load_state(&with_sample(&smp_path.to_string_lossy()));
+        let (l, r) = pl.render(120.0, 8.0, &[]);
+        write_wav(&out_dir.join("_perc_sample.wav"), &l, &r);
+        let (pk_l, rms_l) = stats(&l);
+        let (_, rms_r) = stats(&r);
+        let got = envelope_period(&l[(SR as usize / 4)..], expected / 2, expected * 3 / 2);
+        let err = (got as f64 - expected as f64).abs() / expected as f64;
+        println!("perc sample: peak {pk_l:.3}, rms L {rms_l:.4} R {rms_r:.5}, period {got} ({:.2}% off)", err * 100.0);
+        if rms_l < 0.01 || rms_r > rms_l * 0.01 || err > 0.02 {
+            failures.push(format!("percussion sample did not play (rms L {rms_l}, R {rms_r}, period err {err})"));
+        }
+        let back = pl.save();
+        let saved = back["fields"]["perc-samples"].as_str().unwrap_or_default().to_string();
+        if !saved.contains("_test_sample.wav") {
+            failures.push(format!("sample path not saved with the state: {saved}"));
+        }
+        // A missing file falls back to the synthesized instrument (mono, both sides).
+        pl.load_state(&with_sample("/nonexistent/gone.wav"));
+        let (l, r) = pl.render(120.0, 4.0, &[]);
+        let (_, rms_l) = stats(&l);
+        let (_, rms_r) = stats(&r);
+        println!("perc sample missing: rms L {rms_l:.4} R {rms_r:.4} (instrument plays)");
+        if rms_l < 0.01 || rms_r < rms_l * 0.3 {
+            failures.push("missing sample did not fall back to the instrument".into());
+        }
+
         // ---- everything on at once: stable and finite
         let mut all: Vec<(String, f32)> = [
             "k_on", "rb_on", "rs_on", "tr_on", "sh_on", "wf_on", "mt_on", "pc_on", "lon_1", "lon_2", "lon_3", "lon_4",

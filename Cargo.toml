@@ -1,6 +1,6 @@
 [package]
 name = "stampede"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["GPTmadeit"]
 license = "GPL-3.0-or-later"
@@ -34,6 +34,9 @@ semver = "1"
 sha2 = "0.10"
 process_path = "0.1"
 parking_lot = "0.12"
+# Percussion sample loading: decoders and a native file picker.
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "aiff", "pcm", "adpcm", "flac", "mp3", "ogg", "vorbis"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [profile.release]
 lto = "thin"

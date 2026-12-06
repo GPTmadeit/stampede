@@ -67,6 +67,9 @@ struct UserPreset {
     /// Step data (missing in presets saved by 0.1).
     #[serde(default)]
     patterns: Option<Patterns>,
+    /// Percussion sample paths (missing in presets saved before 0.3).
+    #[serde(default)]
+    samples: Option<crate::samples::SampleSlots>,
 }
 
 /// One entry of the flat preset list used by the browser and the prev/next arrows.
@@ -76,6 +79,7 @@ struct Entry {
     description: String,
     values: Vec<(String, f32)>,
     patterns: Option<Patterns>,
+    samples: Option<crate::samples::SampleSlots>,
     user: bool,
 }
 
@@ -108,6 +112,7 @@ impl EditorState {
                 description: "Saved by you.".into(),
                 values: u.values,
                 patterns: u.patterns,
+                samples: u.samples,
                 user: true,
             }));
     }
@@ -152,6 +157,8 @@ impl EditorState {
         *self.params.preset_name.write() = entry.name.clone();
         *self.params.patterns.write() = entry.patterns.unwrap_or_default();
         self.shared.patterns_changed();
+        // Factory presets use the synthesized instruments only.
+        xpages::set_samples(&self.params, &self.shared, entry.samples.clone().unwrap_or_default());
         // Don't let a stale morph position re-apply over the new preset.
         self.x.last_morph = self.params.x.morph.value();
     }
@@ -174,6 +181,7 @@ impl EditorState {
             name: name.to_string(),
             values,
             patterns: Some(*self.params.patterns.read()),
+            samples: Some(self.params.perc_samples.read().clone()),
         })
         .map_err(|e| e.to_string())?;
         std::fs::write(&file, json).map_err(|e| e.to_string())?;
@@ -205,6 +213,7 @@ fn factory_entries() -> Vec<Entry> {
             description: p.description.into(),
             values: p.values,
             patterns: p.patterns,
+            samples: None,
             user: false,
         })
         .collect()
@@ -284,6 +293,17 @@ pub fn create(params: Arc<StampedeParams>, shared: Arc<Shared>) -> Option<Box<dy
     #[cfg(feature = "standalone")]
     {
         state.startup_preset = std::env::var("STAMPEDE_PRESET").ok();
+        if let Some(l) = std::env::var("STAMPEDE_LANE").ok().and_then(|v| v.parse::<usize>().ok()) {
+            state.x.perc_lane = l.clamp(1, 6) - 1;
+        }
+        // STAMPEDE_SAMPLES="lane:path,lane:path" (1-based lanes) preloads percussion samples.
+        for item in std::env::var("STAMPEDE_SAMPLES").unwrap_or_default().split(',') {
+            if let Some((lane, path)) = item.split_once(':') {
+                if let Ok(lane @ 1..=6) = lane.trim().parse::<usize>() {
+                    xpages::set_lane_sample(&state.params, &state.shared, lane - 1, Some(path.to_string()));
+                }
+            }
+        }
     }
 
     create_egui_editor(

@@ -66,6 +66,9 @@ stereo width.
 - Each lane has its own length (1-32) and rate, so lanes run in polyrhythm. Per step: velocity,
   accent, chance, ratchets (1-4) and microtiming. Pattern, Euclid (hits + rotation) and Random
   modes, swing, humanize, and variation with ghost notes.
+- Your own samples on any lane (WAV, AIFF, FLAC, MP3, Ogg; mono or stereo, up to 30 s): replace
+  the synthesized instrument or layer the two with the Mix knob. The lane's tune, decay and tone
+  repitch, shorten and filter the sample; start point and reverse per lane.
 - Physical resonator: membrane, metal plate, metal bar, tube, string, drumhead, hollow body and
   resonant surface models (up to 12 modes) with damping, stiffness, material, inharmonicity and
   brightness, excited by MIDI, percussion hits, the kick, or another sound.
@@ -164,6 +167,13 @@ CLAP) once before scanning.
   accent, Ctrl/Alt-click to lock it (Random mode and evolution leave locked steps alone). Pick a
   property tab under the grid (velocity, chance, ratchet, timing, gate, vowel...) and draw across
   the bars. The sequencers and the internal kick run while FL Studio plays, or while you hold a key.
+- **Samples on a lane**: select the lane (click its dot), press *Load...* in the SAMPLE panel and
+  pick a file. *<* and *>* step through the other files in that folder, *Play* or a click on the
+  waveform plays the lane once, dragging on the waveform moves the start point. Mix at 100% plays
+  only the sample, 50% layers it with the instrument, 0% switches it off. A square dot marks
+  lanes that play a sample. The project and your saved presets store the file's location, not the
+  audio, so if you move or rename the file the lane goes back to its instrument and the panel
+  shows "file not found": load it again from its new place.
 - **Percussion from the keyboard**: switch on *MIDI 60-65* and notes 60-65 (C5-F5 in FL Studio)
   play lanes 1-6.
 - **Sidechain from a real kick**: set the sidechain mode to *External input* (or *Both*), then in

@@ -1039,6 +1039,13 @@ pub struct PercLaneParams {
     pub rotation: IntParam,
     #[id = "phum"]
     pub humanize: FloatParam,
+    /// Balance between the synthesized instrument and the lane's loaded sample.
+    #[id = "psmix"]
+    pub sample_mix: FloatParam,
+    #[id = "psstart"]
+    pub sample_start: FloatParam,
+    #[id = "psrev"]
+    pub sample_reverse: BoolParam,
 }
 
 impl PercLaneParams {
@@ -1066,6 +1073,9 @@ impl PercLaneParams {
             hits: int(&format!("Perc {n} Euclid Hits"), hits, 0, 32),
             rotation: int(&format!("Perc {n} Rotation"), 0, 0, 31),
             humanize: percent(&format!("Perc {n} Humanize"), 0.0),
+            sample_mix: percent(&format!("Perc {n} Sample Mix"), 1.0),
+            sample_start: percent(&format!("Perc {n} Sample Start"), 0.0),
+            sample_reverse: BoolParam::new(format!("Perc {n} Sample Reverse"), false),
         }
     }
 }

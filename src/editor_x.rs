@@ -812,7 +812,15 @@ pub(super) fn perc_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
                 let lc = if sel { c } else { c.gamma_multiply(0.6) };
                 power(ui, s, &lp.on, lc);
                 let (lr, lresp) = ui.allocate_exact_size(vec2(14.0, 26.0), Sense::click());
-                ui.painter().circle_filled(lr.center(), 3.0 + flash * 3.0, c.gamma_multiply(0.25 + flash * 0.75));
+                let sampled = lp.sample_mix.value() > 0.0 && sh.samples.info(li).2.is_some();
+                if sampled {
+                    // A square marks lanes that play a sample.
+                    let r = Rect::from_center_size(lr.center(), vec2(7.0 + flash * 4.0, 7.0 + flash * 4.0));
+                    ui.painter().rect_filled(r, 1, c.gamma_multiply(0.45 + flash * 0.55));
+                } else {
+                    ui.painter().circle_filled(lr.center(), 3.0 + flash * 3.0, c.gamma_multiply(0.25 + flash * 0.75));
+                }
+                let lresp = if sampled { lresp.on_hover_text(lane_label(&sh, lp, li)) } else { lresp };
                 if lresp.clicked() {
                     st.x.perc_lane = li;
                 }
@@ -878,8 +886,8 @@ pub(super) fn perc_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
         let li = st.x.perc_lane;
         let lp = &p.x.perc_lanes[li];
         let len = lp.length.value().max(1) as usize;
-        let title = format!("STEP EDITOR · LANE {} ({})", li + 1, lp.instrument.value().variants_name());
-        panel(ui, s, &title, None, c, vec2(560.0, 200.0), |ui| {
+        let title = format!("STEPS · LANE {} ({})", li + 1, lane_label(&st.shared, lp, li));
+        panel(ui, s, &title, None, c, vec2(392.0, 200.0), |ui| {
             prop_tabs(ui, &mut st.x.perc_prop, &TRIG_PROPS, c);
             let edits = prop_editor(ui, "pprop", &pats.perc[li].steps, None, st.x.perc_prop, len, c, vec2(ui.available_width(), 120.0));
             if !edits.is_empty() {
@@ -890,8 +898,9 @@ pub(super) fn perc_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
                     }
                 });
             }
-            small(ui, "Draw values across the steps. Probability and humanize are seeded: playback repeats exactly.");
+            small(ui, "Draw values across the steps. Chance and humanize are seeded: playback repeats.");
         });
+        sample_panel(ui, s, st, li);
         let r = &p.x.reso;
         let rc = TEAL;
         panel(ui, s, "PHYSICAL RESONATOR", Some(&r.on), rc, vec2(ui.available_width(), 200.0), |ui| {
@@ -2144,5 +2153,199 @@ pub(super) fn space_page(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState) {
             });
             hint(ui, "The kick, rumble and sub skip the delay/reverb/granular chain and the pump.");
         });
+    });
+}
+
+// ---------------------------------------------------------------- percussion samples
+
+/// Folder the file picker opens in (last one used).
+static LAST_DIR: parking_lot::Mutex<Option<std::path::PathBuf>> = parking_lot::Mutex::new(None);
+static PICKER_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Name shown for a lane: the sample's file name when it plays one, else the instrument.
+fn lane_label(sh: &Shared, lp: &PercLaneParams, li: usize) -> String {
+    let inst = lp.instrument.value().variants_name();
+    match sh.samples.info(li) {
+        (_, _, Some(d)) if lp.sample_mix.value() > 0.0 => {
+            let name = std::path::Path::new(&d.name).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if lp.sample_mix.value() < 1.0 {
+                format!("{inst} + {name}")
+            } else {
+                name
+            }
+        }
+        (Some(_), crate::samples::SlotStatus::Failed(_), _) => format!("{inst}, sample missing"),
+        _ => inst.to_string(),
+    }
+}
+
+/// Points a lane at a file (or clears it) and loads it in the background.
+pub(super) fn set_lane_sample(params: &StampedeParams, sh: &Shared, lane: usize, path: Option<String>) {
+    params.perc_samples.write().lanes[lane] = path.clone();
+    if let Some(dir) = path.as_ref().and_then(|p| std::path::Path::new(p).parent()) {
+        *LAST_DIR.lock() = Some(dir.to_path_buf());
+    }
+    sh.samples.load_async(lane, path);
+}
+
+/// Replaces every lane's sample (preset load).
+pub(super) fn set_samples(params: &StampedeParams, sh: &Shared, slots: crate::samples::SampleSlots) {
+    for (lane, path) in slots.lanes.iter().enumerate() {
+        if sh.samples.info(lane).0 != *path {
+            sh.samples.load_async(lane, path.clone());
+        }
+    }
+    *params.perc_samples.write() = slots;
+}
+
+/// Opens the system file picker for a lane. Runs off the GUI thread where the OS allows it, so the
+/// host keeps drawing (macOS needs dialogs on the main thread).
+fn pick_sample(params: Arc<StampedeParams>, sh: Arc<Shared>, lane: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if PICKER_OPEN.swap(true, SeqCst) {
+        return;
+    }
+    let start = sh
+        .samples
+        .info(lane)
+        .0
+        .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()))
+        .or_else(|| LAST_DIR.lock().clone())
+        .or_else(dirs::audio_dir)
+        .or_else(dirs::home_dir);
+    let run = move || {
+        let mut d = rfd::FileDialog::new()
+            .set_title(format!("Sample for percussion lane {}", lane + 1))
+            .add_filter("Audio", &crate::samples::EXTENSIONS);
+        if let Some(dir) = start {
+            d = d.set_directory(dir);
+        }
+        if let Some(file) = d.pick_file() {
+            set_lane_sample(&params, &sh, lane, Some(file.to_string_lossy().into_owned()));
+        }
+        PICKER_OPEN.store(false, SeqCst);
+    };
+    if cfg!(target_os = "macos") {
+        run();
+    } else {
+        std::thread::spawn(run);
+    }
+}
+
+/// Steps to the previous / next audio file in the current sample's folder.
+fn step_sample(params: &StampedeParams, sh: &Shared, lane: usize, dir: i32) {
+    let Some(cur) = sh.samples.info(lane).0 else {
+        return;
+    };
+    let cur = std::path::PathBuf::from(cur);
+    let list = crate::samples::siblings(&cur);
+    if list.is_empty() {
+        return;
+    }
+    let i = list.iter().position(|p| *p == cur).map_or(0, |i| (i as i32 + dir).rem_euclid(list.len() as i32) as usize);
+    set_lane_sample(params, sh, lane, Some(list[i].to_string_lossy().into_owned()));
+    sh.samples.audition[lane].fetch_add(1, Ordering::Relaxed);
+}
+
+fn sample_panel(ui: &mut Ui, s: &ParamSetter, st: &mut EditorState, li: usize) {
+    use crate::samples::SlotStatus;
+    let p = st.params.clone();
+    let sh = st.shared.clone();
+    let lp = &p.x.perc_lanes[li];
+    let c = AMBER;
+    let (path, status, data) = sh.samples.info(li);
+    panel(ui, s, &format!("SAMPLE · LANE {}", li + 1), None, c, vec2(300.0, 200.0), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if btn(ui, "Load...", false, c).on_hover_text("Pick a WAV, AIFF, FLAC, MP3 or Ogg file for this lane").clicked() {
+                pick_sample(p.clone(), sh.clone(), li);
+            }
+            let has = path.is_some();
+            if btn(ui, "<", false, c).on_hover_text("Previous file in the same folder").clicked() && has {
+                step_sample(&p, &sh, li, -1);
+            }
+            if btn(ui, ">", false, c).on_hover_text("Next file in the same folder").clicked() && has {
+                step_sample(&p, &sh, li, 1);
+            }
+            if btn(ui, "Play", false, c).on_hover_text("Hear this lane once").clicked() {
+                sh.samples.audition[li].fetch_add(1, Ordering::Relaxed);
+            }
+            if btn(ui, "Clear", false, c).on_hover_text("Back to the synthesized instrument").clicked() && has {
+                set_lane_sample(&p, &sh, li, None);
+            }
+        });
+        let (text, color) = match (&path, &status, &data) {
+            (None, _, _) => ("No sample: the lane plays its synthesized instrument".to_string(), DIM),
+            (Some(_), SlotStatus::Loading, _) => ("Loading...".to_string(), DIM),
+            (Some(pth), SlotStatus::Failed(e), _) => {
+                let name = std::path::Path::new(pth).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                (format!("{name}: {e}"), Color32::from_rgb(235, 90, 80))
+            }
+            (Some(_), _, Some(d)) => (
+                format!("{}  ·  {:.2} s  ·  {} kHz {}", d.name, d.seconds(), (d.sr / 100.0).round() / 10.0, if d.stereo() { "stereo" } else { "mono" }),
+                TEXT,
+            ),
+            _ => (String::new(), DIM),
+        };
+        let resp = ui.add(egui::Label::new(egui::RichText::new(text).size(11.0).color(color)).truncate());
+        if let Some(pth) = &path {
+            resp.on_hover_text(pth);
+        }
+
+        // Waveform: click to hear it, drag to move the start point.
+        let (rect, wresp) = ui.allocate_exact_size(vec2(ui.available_width(), 74.0), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4, Color32::from_rgb(9, 9, 11));
+        if let Some(d) = &data {
+            let n = d.overview.len();
+            let rev = lp.sample_reverse.value();
+            let start = lp.sample_start.value();
+            for (i, v) in d.overview.iter().enumerate() {
+                let x0 = rect.left() + rect.width() * i as f32 / n as f32;
+                let frac = i as f32 / n as f32;
+                let played = if rev { frac <= 1.0 - start } else { frac >= start };
+                let h = (v.min(1.0)).sqrt() * rect.height() * 0.46;
+                let col = if played { c.gamma_multiply(0.85) } else { c.gamma_multiply(0.25) };
+                painter.rect_filled(Rect::from_min_max(egui::pos2(x0, rect.center().y - h), egui::pos2(x0 + rect.width() / n as f32 + 0.5, rect.center().y + h)), 0, col);
+            }
+            let sx = rect.left() + rect.width() * if rev { 1.0 - start } else { start };
+            painter.line_segment([egui::pos2(sx, rect.top()), egui::pos2(sx, rect.bottom())], egui::Stroke::new(1.5f32, TEXT));
+            let pos = sh.perc_sample_pos[li].load(Ordering::Relaxed);
+            if pos >= 0.0 {
+                let px = rect.left() + rect.width() * pos;
+                painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], egui::Stroke::new(1.0f32, Color32::WHITE));
+                ui.ctx().request_repaint();
+            }
+            if wresp.dragged() {
+                if let Some(m) = wresp.interact_pointer_pos() {
+                    let f = ((m.x - rect.left()) / rect.width()).clamp(0.0, 0.99);
+                    let v = if rev { 1.0 - f } else { f };
+                    s.set_parameter(&lp.sample_start, v.clamp(0.0, 0.99));
+                }
+            }
+            if wresp.drag_started() {
+                s.begin_set_parameter(&lp.sample_start);
+            }
+            if wresp.drag_stopped() {
+                s.end_set_parameter(&lp.sample_start);
+            }
+            if wresp.clicked() {
+                sh.samples.audition[li].fetch_add(1, Ordering::Relaxed);
+            }
+            wresp.on_hover_text("Click: play. Drag: set the start point.");
+        } else {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Load a sample to layer or replace the instrument", egui::FontId::proportional(11.0), DIM);
+            if wresp.clicked() {
+                pick_sample(p.clone(), sh.clone(), li);
+            }
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            mini(ui, s, &lp.sample_mix, "Mix", 96.0, c).on_hover_text("0% instrument only, 50% both layers, 100% sample only");
+            mini(ui, s, &lp.sample_start, "Start", 96.0, c);
+            pill(ui, s, &lp.sample_reverse, "REV", c);
+        });
+        small(ui, "Tune, Dec and Tone on the lane shape the sample too.");
     });
 }

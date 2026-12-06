@@ -61,6 +61,10 @@ pub struct Shared {
     pub matrix_value: [AtomicF32; 8],
     /// Bumped by the editor whenever it edits the step data, so the audio thread re-reads it.
     pub pattern_rev: AtomicU32,
+    /// Decoded percussion samples (see `samples.rs`).
+    pub samples: std::sync::Arc<crate::samples::SampleBank>,
+    /// Sample playhead per perc lane (0..1, negative when not playing) for the editor.
+    pub perc_sample_pos: [AtomicF32; 6],
 }
 
 impl Default for Shared {
@@ -117,6 +121,8 @@ impl Default for Shared {
             seq_running: AtomicBool::new(false),
             matrix_value: Default::default(),
             pattern_rev: AtomicU32::new(0),
+            samples: Default::default(),
+            perc_sample_pos: std::array::from_fn(|_| AtomicF32::new(-1.0)),
         }
     }
 }
